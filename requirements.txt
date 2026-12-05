@@ -1,1 +1,1 @@
-streamlit==1.63.0
+streamlit[auth]==1.63.0
