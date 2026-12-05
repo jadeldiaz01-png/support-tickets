@@ -8,6 +8,9 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 DynamicUser=yes
+RuntimeDirectory=jadel-support-staging-panel
+RuntimeDirectoryMode=0700
+Environment=HOME=/run/jadel-support-staging-panel
 WorkingDirectory=/opt/jadel-support-staging-frontend/app
 UMask=0077
 NoNewPrivileges=yes
