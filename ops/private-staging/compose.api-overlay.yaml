@@ -1,0 +1,25 @@
+# Apply only after the staging backplane and all dependency checks pass.
+# Usage: -f ops/staging/compose.yaml -f ops/private-staging/compose.api-overlay.yaml
+services:
+  support-api:
+    networks: [support-staging, private-dependencies]
+    env_file: !override
+      - path: ${SUPPORT_STAGING_ENV_FILE:?Point to the protected, rendered Support staging environment}
+        format: raw
+    environment:
+      SUPPORT_OIDC_ISSUER: https://localhost:18443/realms/support-staging
+      SUPPORT_OIDC_AUDIENCE: support-api-staging
+      SUPPORT_OIDC_JWKS_URL: https://support-idp:8443/realms/support-staging/protocol/openid-connect/certs
+      SUPPORT_OPA_DECISION_URL: http://opa:8181/v1/data/support/authz/allow
+      SSL_CERT_FILE: /run/support-stage-ca/ca.crt
+    volumes:
+      - type: bind
+        source: ${SUPPORT_STAGE_PRIVATE_DIR:?}/tls/ca.crt
+        target: /run/support-stage-ca/ca.crt
+        read_only: true
+        bind:
+          create_host_path: false
+networks:
+  private-dependencies:
+    external: true
+    name: jadel-support-stage-backplane
