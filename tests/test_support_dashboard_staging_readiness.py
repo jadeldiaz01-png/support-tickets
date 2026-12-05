@@ -1,6 +1,9 @@
 """Acceptance-client tests. No external services or actual JWTs are used."""
 
+from contextlib import redirect_stderr, redirect_stdout
+from http.client import HTTPException
 import importlib.util
+from io import StringIO
 import json
 from pathlib import Path
 import unittest
@@ -102,3 +105,21 @@ class SupportDashboardStagingReadinessTests(unittest.TestCase):
             file.symlink_to(directory / checker.TOKEN_FILES[1])
             with self.assertRaisesRegex(checker.Rejected, "TOKEN_INPUT_UNAVAILABLE"):
                 checker.secure_read_tokens(directory)
+
+
+    def test_http_protocol_error_emits_static_cli_evidence(self):
+        output, error = StringIO(), StringIO()
+        with (
+            patch.object(checker, "secure_read_tokens", return_value=TOKENS),
+            patch.object(checker, "build_opener") as opener,
+            redirect_stdout(output),
+            redirect_stderr(error),
+        ):
+            opener.return_value.open.side_effect = HTTPException("synthetic diagnostics")
+            result = checker.main(["--fixture", str(FIXTURE), "--token-dir", "unused"])
+        self.assertEqual(result, 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(json.loads(error.getvalue()), {
+            "status": "FAIL", "check": "RESPONSE_UNAVAILABLE", "production_authorized": False,
+        })
+        self.assertNotIn("synthetic diagnostics", error.getvalue())

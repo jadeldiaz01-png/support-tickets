@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from datetime import date, datetime, timezone
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -73,7 +74,7 @@ def get(path, token=None):
             return response.getcode(), response.headers.get("Cache-Control", ""), json.loads(raw, object_pairs_hook=strict_object)
     except Rejected:
         raise
-    except (OSError, ValueError):
+    except (HTTPException, OSError, ValueError):
         raise Rejected("RESPONSE_UNAVAILABLE") from None
 
 
