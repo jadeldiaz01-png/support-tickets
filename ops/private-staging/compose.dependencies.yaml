@@ -1,0 +1,126 @@
+name: jadel-support-stage-deps
+services:
+  support-db:
+    image: ${SUPPORT_POSTGRES_IMAGE:?Pin official PostgreSQL image at an approved digest}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: support_stage_owner
+      POSTGRES_PASSWORD_FILE: /run/secrets/stage_db_owner_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    secrets: [stage_db_owner_password]
+    volumes:
+      - support-db:/var/lib/postgresql/data
+    networks: [backplane]
+    mem_limit: 768m
+    security_opt: [no-new-privileges:true]
+
+  oidc-db:
+    image: ${SUPPORT_POSTGRES_IMAGE:?Pin official PostgreSQL image at an approved digest}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: support_oidc_owner
+      POSTGRES_PASSWORD_FILE: /run/secrets/oidc_db_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    secrets: [oidc_db_password]
+    volumes:
+      - oidc-db:/var/lib/postgresql/data
+    networks: [oidc-store]
+    mem_limit: 640m
+    security_opt: [no-new-privileges:true]
+
+  opa:
+    image: ${SUPPORT_OPA_IMAGE:?Pin official OPA image at an approved digest}
+    restart: unless-stopped
+    command: ["run", "--server", "--addr", "0.0.0.0:8181", "--config-file=/policies/opa-config.yaml", "/policies/support.rego"]
+    volumes:
+      - type: bind
+        source: ${SUPPORT_BACKEND_CHECKOUT:?Set exact approved backend checkout}/policy/support.rego
+        target: /policies/support.rego
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./opa-config.yaml:/policies/opa-config.yaml:ro
+    networks: [backplane]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+
+  support-idp:
+    image: ${SUPPORT_KEYCLOAK_IMAGE:?Pin official Keycloak image at an approved digest}
+    restart: unless-stopped
+    depends_on: [oidc-db]
+    command: ["start", "--import-realm"]
+    env_file:
+      - path: ${SUPPORT_STAGE_PRIVATE_DIR:?Set a private staging directory}/keycloak.env
+        format: raw
+    environment:
+      KC_HOSTNAME: https://localhost:18443
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HTTPS_CERTIFICATE_FILE: /certs/idp.crt
+      KC_HTTPS_CERTIFICATE_KEY_FILE: /certs/idp.key
+      KC_HTTP_ENABLED: "false"
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://oidc-db:5432/support_oidc_stage
+      KC_DB_USERNAME: support_oidc_stage
+    volumes:
+      - type: bind
+        source: ${SUPPORT_STAGE_PRIVATE_DIR:?}/tls/idp
+        target: /certs
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SUPPORT_STAGE_PRIVATE_DIR:?}/realm-import
+        target: /opt/keycloak/data/import
+        read_only: true
+        bind:
+          create_host_path: false
+    ports: ["127.0.0.1:18443:8443"]
+    networks: [backplane, oidc-store, idp-entry]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 1400m
+
+  support-secrets:
+    image: ${SUPPORT_OPENBAO_IMAGE:?Pin official OpenBao image at an approved digest}
+    restart: unless-stopped
+    command: ["server", "-config=/bao/config/server.hcl"]
+    volumes:
+      - type: bind
+        source: ${SUPPORT_STAGE_PRIVATE_DIR:?}/bao-config
+        target: /bao/config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SUPPORT_STAGE_PRIVATE_DIR:?}/tls/bao
+        target: /certs
+        read_only: true
+        bind:
+          create_host_path: false
+      - support-secrets:/bao/file
+    ports: ["127.0.0.1:18200:8200"]
+    networks: [secret-admin]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 384m
+
+networks:
+  backplane:
+    name: jadel-support-stage-backplane
+    internal: true
+  oidc-store:
+    internal: true
+  idp-entry: {}
+  secret-admin: {}
+volumes:
+  support-db: {}
+  oidc-db: {}
+  support-secrets: {}
+secrets:
+  stage_db_owner_password:
+    file: ${SUPPORT_STAGE_PRIVATE_DIR:?}/postgres-owner.password
+  oidc_db_password:
+    file: ${SUPPORT_STAGE_PRIVATE_DIR:?}/keycloak-postgres-owner.password

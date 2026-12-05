@@ -1,0 +1,15 @@
+{
+  "realm":"support-staging","enabled":true,"sslRequired":"all",
+  "registrationAllowed":false,"resetPasswordAllowed":false,"rememberMe":false,"bruteForceProtected":true,"accessTokenLifespan":300,
+  "clients":[{
+    "clientId":"support-dashboard-staging","name":"Support Dashboard Staging","protocol":"openid-connect","enabled":true,
+    "publicClient":false,"bearerOnly":false,"clientAuthenticatorType":"client-secret","standardFlowEnabled":true,
+    "implicitFlowEnabled":false,"directAccessGrantsEnabled":false,"serviceAccountsEnabled":false,"fullScopeAllowed":false,
+    "redirectUris":["https://localhost:18502/oauth2callback"],"webOrigins":[],"attributes":{"pkce.code.challenge.method":"S256"},
+    "protocolMappers":[
+      {"name":"support-api-staging-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","consentRequired":false,"config":{"included.custom.audience":"support-api-staging","access.token.claim":"true","id.token.claim":"false"}},
+      {"name":"tenant_id","protocol":"openid-connect","protocolMapper":"oidc-usermodel-attribute-mapper","consentRequired":false,"config":{"user.attribute":"tenant_id","claim.name":"tenant_id","jsonType.label":"String","multivalued":"false","access.token.claim":"true","id.token.claim":"false","userinfo.token.claim":"false","lightweight.claim":"false"}},
+      {"name":"support_role","protocol":"openid-connect","protocolMapper":"oidc-usermodel-attribute-mapper","consentRequired":false,"config":{"user.attribute":"support_role","claim.name":"support_role","jsonType.label":"String","multivalued":"false","access.token.claim":"true","id.token.claim":"false","userinfo.token.claim":"false","lightweight.claim":"false"}}
+    ]
+  }]
+}
