@@ -1,7 +1,8 @@
 name: jadel-support-stage-deps
 services:
   support-db:
-    image: ${SUPPORT_POSTGRES_IMAGE:?Pin official PostgreSQL image at an approved digest}
+    image: registry-1.docker.io/library/postgres@sha256:d755a91aff87574a57060f86ecc0d55f83ccb51ceec6ec6f904c1210d018d998
+    platform: linux/amd64
     restart: unless-stopped
     environment:
       POSTGRES_DB: postgres
@@ -16,7 +17,8 @@ services:
     security_opt: [no-new-privileges:true]
 
   oidc-db:
-    image: ${SUPPORT_POSTGRES_IMAGE:?Pin official PostgreSQL image at an approved digest}
+    image: registry-1.docker.io/library/postgres@sha256:d755a91aff87574a57060f86ecc0d55f83ccb51ceec6ec6f904c1210d018d998
+    platform: linux/amd64
     restart: unless-stopped
     environment:
       POSTGRES_DB: postgres
@@ -31,7 +33,8 @@ services:
     security_opt: [no-new-privileges:true]
 
   opa:
-    image: ${SUPPORT_OPA_IMAGE:?Pin official OPA image at an approved digest}
+    image: registry-1.docker.io/openpolicyagent/opa@sha256:48a716fc12029cdb803cfe47c5c889dfd9795745f57769a0c4d619e7487c3aa9
+    platform: linux/amd64
     restart: unless-stopped
     command: ["run", "--server", "--addr", "0.0.0.0:8181", "--config-file=/policies/opa-config.yaml", "/policies/support.rego"]
     volumes:
@@ -49,7 +52,8 @@ services:
     mem_limit: 128m
 
   support-idp:
-    image: ${SUPPORT_KEYCLOAK_IMAGE:?Pin official Keycloak image at an approved digest}
+    image: quay.io/keycloak/keycloak@sha256:75b5c435a83b530caba5923922f93d47b2e3f8b4ad9e79200581122996653e55
+    platform: linux/amd64
     restart: unless-stopped
     depends_on: [oidc-db]
     command: ["start", "--import-realm"]
@@ -85,13 +89,16 @@ services:
     mem_limit: 1400m
 
   support-secrets:
-    image: ${SUPPORT_OPENBAO_IMAGE:?Pin official OpenBao image at an approved digest}
+    image: ghcr.io/openbao/openbao@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+    platform: linux/amd64
     restart: unless-stopped
-    command: ["server", "-config=/bao/config/server.hcl"]
+    init: true
+    entrypoint: ["/usr/bin/bao"]
+    command: ["server", "-config=/openbao/config/server.hcl"]
     volumes:
       - type: bind
         source: ${SUPPORT_STAGE_PRIVATE_DIR:?}/bao-config
-        target: /bao/config
+        target: /openbao/config
         read_only: true
         bind:
           create_host_path: false
@@ -101,9 +108,10 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      - support-secrets:/bao/file
+      - support-secrets:/openbao/file
     ports: ["127.0.0.1:18200:8200"]
     networks: [secret-admin]
+    cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     mem_limit: 384m
 

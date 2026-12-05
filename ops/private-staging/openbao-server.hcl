@@ -1,11 +1,12 @@
 # Dedicated staging-only instance. Host Compose publishing must be loopback-only.
 # Prefer an unprivileged process; require encrypted swap or disable swap on host.
-disable_mlock = true
 ui = false
 api_addr = "https://support-secrets:8200"
+cluster_addr = "https://support-secrets:8201"
 
-storage "file" {
-  path = "/bao/file"
+storage "raft" {
+  path = "/openbao/file"
+  node_id = "support-staging-01"
 }
 listener "tcp" {
   address = "0.0.0.0:8200"
