@@ -44,3 +44,14 @@ def test_template_contains_no_real_credentials() -> None:
     assert "REPLACE_WITH_STAGING_PASSWORD" in content
     assert "example.invalid" in content
     assert "nexus-ai-automation" not in content
+
+
+def test_opa_template_targets_the_shipped_rego_decision() -> None:
+    from urllib.parse import urlsplit
+
+    policy = (ROOT / "policy" / "support.rego").read_text(encoding="utf-8")
+    package = re.search(r"^package ([a-z.]+)$", policy, re.MULTILINE)
+    assert package and re.search(r"^default allow := false$", policy, re.MULTILINE)
+    decision_url, = [line.split("=", 1)[1] for line in EXAMPLE.read_text(encoding="utf-8").splitlines()
+                     if line.startswith("SUPPORT_OPA_DECISION_URL=")]
+    assert urlsplit(decision_url).path == "/v1/data/" + package.group(1).replace(".", "/") + "/allow"
