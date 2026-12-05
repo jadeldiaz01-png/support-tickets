@@ -1,0 +1,41 @@
+[Unit]
+Description=Support Tickets private staging panel
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/jadel-support-staging-frontend/app
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=640M
+CPUQuota=100%
+TasksMax=100
+LoadCredential=secrets.toml:/home/ubuntu/support-staging-private/frontend-secrets.toml
+LoadCredential=ca.crt:/home/ubuntu/support-staging-private/tls/ca.crt
+LoadCredential=front.crt:/home/ubuntu/support-staging-private/tls/frontend/frontend.crt
+LoadCredential=front.key:/home/ubuntu/support-staging-private/tls/frontend/frontend.key
+Environment=SUPPORT_FRONTEND_ENV=staging
+Environment=SUPPORT_API_BASE_URL=http://127.0.0.1:18080
+Environment=STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SSL_CERT_FILE=%d/ca.crt
+Environment=REQUESTS_CA_BUNDLE=%d/ca.crt
+UnsetEnvironment=ALL_PROXY HTTPS_PROXY HTTP_PROXY all_proxy https_proxy http_proxy
+ExecStartPre=/usr/bin/bash /opt/jadel-support-staging-frontend/verify-local-dependencies.sh %d/ca.crt
+ExecStart=/opt/jadel-support-staging-frontend/venv/bin/streamlit run /opt/jadel-support-staging-frontend/app/streamlit_app.py --server.address=127.0.0.1 --server.port=18502 --server.headless=true --server.sslCertFile=%d/front.crt --server.sslKeyFile=%d/front.key --secrets.files=%d/secrets.toml
+Restart=on-failure
+RestartSec=30s
+TimeoutStartSec=120s
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target
