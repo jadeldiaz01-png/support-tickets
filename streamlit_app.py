@@ -1,14 +1,80 @@
 import datetime
 import random
+import os
 
 import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-# Show app title and description.
+from support_dashboard_frontend import DashboardUnavailable, read_summary, session_access_token, validate_origin
+
+
+def show_staging_dashboard(origin):
+    st.title("Support dashboard · staging only")
+    st.caption("Read-only aggregates. Synthetic staging tenants only. No production data.")
+    try:
+        validate_origin(origin)
+    except DashboardUnavailable:
+        st.error("The staging dashboard configuration is invalid.")
+        return
+    try:
+        logged_in = getattr(st.user, "is_logged_in", False)
+        if not logged_in:
+            if st.button("Sign in to staging"):
+                st.login()
+            return
+        if st.button("Sign out"):
+            st.logout()
+            return
+        token = session_access_token(st.user)
+    except Exception:
+        st.error("Staging authentication is not available.")
+        return
+    if token is None:
+        st.error("Your staging session has no API access token. Sign out and sign in again.")
+        return
+
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    with st.form("staging_summary_filters"):
+        start = st.date_input("Start date (UTC, included)", value=today - datetime.timedelta(days=7))
+        end = st.date_input("End date (UTC, excluded)", value=today)
+        submitted = st.form_submit_button("Load aggregate counts")
+    if not submitted:
+        return
+    if not 1 <= (end - start).days <= 90:
+        st.error("Choose a date window from 1 to 90 days.")
+        return
+    try:
+        summary = read_summary(origin, token, start, end)
+    except DashboardUnavailable:
+        st.error("Staging data is unavailable. No demo data is substituted.")
+        return
+    st.metric("Tickets created", summary["total_created"])
+    st.subheader("Current status and priority of tickets created in the selected window")
+    left, right = st.columns(2)
+    left.table([{"Status": key, "Count": value} for key, value in summary["status_counts"].items()])
+    right.table([{"Priority": key, "Count": value} for key, value in summary["priority_counts"].items()])
+    st.subheader("Tickets created by UTC day")
+    st.table(summary["created_by_day"])
+
+
+# Any explicit config, including an empty or invalid value, selects fail-closed staging.
+staging_origin = os.environ.get("SUPPORT_API_BASE_URL")
+frontend_env = os.environ.get("SUPPORT_FRONTEND_ENV")
+if staging_origin is not None or frontend_env is not None:
+    st.set_page_config(page_title="Support dashboard · staging only", page_icon="🎫")
+    if frontend_env != "staging":
+        st.error("Staging requires an explicitly designated frontend environment.")
+    else:
+        show_staging_dashboard(staging_origin)
+    st.stop()
+
+# The previous interface is contained in the unconfigured synthetic mode only.
+
 st.set_page_config(page_title="Support tickets", page_icon="🎫")
-st.title("🎫 Support tickets")
+st.title("🎫 Support tickets · synthetic demo")
+st.warning("Demo only. Tickets are fictitious and stay in this browser session; no support API is connected.")
 st.write(
     """
     This app shows how you can build an internal tool in Streamlit. Here, we are 
