@@ -1,0 +1,4 @@
+# Mount this and the pinned repository policy read-only.
+# Bind only in a dedicated unpublished Compose network; do not publish OPA ports.
+decision_logs:
+  console: false

@@ -1,0 +1,34 @@
+{
+  "synthetic_only": true,
+  "start": "2026-10-01",
+  "end": "2026-10-03",
+  "tenant_a": [
+    {
+      "day": "2026-10-01",
+      "status": "OPEN",
+      "priority": "LOW"
+    },
+    {
+      "day": "2026-10-02",
+      "status": "WAITING_CUSTOMER",
+      "priority": "HIGH"
+    }
+  ],
+  "tenant_b": [
+    {
+      "day": "2026-10-01",
+      "status": "RESOLVED",
+      "priority": "MEDIUM"
+    },
+    {
+      "day": "2026-10-01",
+      "status": "CLOSED",
+      "priority": "LOW"
+    },
+    {
+      "day": "2026-10-02",
+      "status": "RESOLVED",
+      "priority": "CRITICAL"
+    }
+  ]
+}
