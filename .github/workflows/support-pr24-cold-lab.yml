@@ -52,9 +52,11 @@ jobs:
                 export RUNNER_TEMP=/var/lib/support24
                 export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/browsers"
                 install -d -m 0700 "$RUNNER_TEMP"
+                echo SUPPORT_COLD_GUEST_SETUP_STARTED=PASS
                 apt-get -qq update
-                DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends docker.io docker-compose-v2 python3-venv git curl openssl ca-certificates >/var/log/support24-apt.log 2>&1
+                DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends docker.io docker-compose-v2 python3-venv git curl openssl ca-certificates >/var/log/support24-apt.log 2>&1 || { grep -E "^(E:|Err:)" /var/log/support24-apt.log | head -12; exit 25; }
                 systemctl enable --now docker.service
+                echo SUPPORT_COLD_GUEST_DOCKER_ACTIVE=PASS
                 source /etc/os-release
                 test "$ID:$VERSION_ID" = ubuntu:24.04
                 docker version --format 'DOCKER={{.Server.Version}}'
@@ -76,7 +78,6 @@ jobs:
                 export SUPPORT_BACKEND_CHECKOUT="$PWD" SUPPORT_STAGE_PRIVATE_DIR="$PWD/private"
                 d() { docker compose --project-name support-pr24-native-lab -f ops/private-staging/compose.dependencies.yaml "$@"; }
                 cleanup() { d down --volumes --remove-orphans > /dev/null 2>&1 || true; }
-                trap cleanup EXIT
                 p="$SUPPORT_STAGE_PRIVATE_DIR"
                 install -d -m 0755 "$p/tls" "$p/tls/idp" "$p/tls/bao" "$p/bao-config" "$p/realm-import"
                 cp ops/private-staging/openbao-server.hcl "$p/bao-config/server.hcl"
@@ -248,7 +249,6 @@ jobs:
                   s down --volumes --remove-orphans > /dev/null 2>&1 || true
                   cleanup
                 }
-                trap cleanup_all EXIT
                 
                 owner_pw=$(openssl rand -hex 24)
                 runtime_pw=$(openssl rand -hex 24)
@@ -280,7 +280,8 @@ jobs:
                 venv=/opt/jadel-support-staging-frontend/venv
                 install -d -m 0755 /opt/jadel-support-staging-frontend
                 (umask 022; python3 -m venv "$venv"; "$venv/bin/pip" install --no-input --quiet --disable-pip-version-check -r requirements.txt 'playwright==1.57.0')
-                "$venv/bin/python" -m playwright install --with-deps chromium >/var/log/support24-browser-install.log 2>&1
+                "$venv/bin/python" -m playwright install --with-deps chromium >/var/log/support24-browser-install.log 2>&1 || { grep -Ei "error|failed" /var/log/support24-browser-install.log | head -12; exit 26; }
+                echo SUPPORT_COLD_GUEST_BROWSER_INSTALLED=PASS
                 install -d -m 0700 "$p/tls/panel"
                 panel_key="$p/tls/panel/panel.key"
                 panel_cert="$p/tls/panel/panel.crt"
@@ -411,27 +412,30 @@ jobs:
           printf 'instance-id: support24-kvm-20261209\nlocal-hostname: support24-kvm-lab\n' > meta-data
           cloud-localds seed.iso user-data meta-data
           qpid=''
+          touch "$t/serial.log" "$t/qemu.log"
           finish() { if [[ -n "$qpid" ]]; then sudo kill "$qpid" 2>/dev/null || true; fi; rm -rf -- "$t"; }
           trap finish EXIT
           sudo timeout --kill-after 10s 1080 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 3 -m 8192 \
            -display none -monitor none -serial "file:$t/serial.log" -nic user,model=virtio-net-pci \
            -drive "if=virtio,format=qcow2,file=$t/guest.qcow2" -drive "media=cdrom,readonly=on,file=$t/seed.iso" > "$t/qemu.log" 2>&1 &
           qpid=$!
+          capture() {
+            grep -Eo 'SUPPORT_(COLD|FULL|LAB|CANDIDATE)_[A-Z0-9_]+(=[a-zA-Z0-9_.:]+)?' "$t/serial.log" || true
+          }
           seen=0
           while kill -0 "$qpid" 2>/dev/null; do
-           if [[ -e "$t/serial.log" ]]; then
-            grep -E '^(SUPPORT_(COLD|FULL|LAB|CANDIDATE)_[A-Z0-9_]+)(=[a-zA-Z0-9_.:]+)?\r?$' "$t/serial.log" | tr -d '\r' | tail -n "+$((seen+1))" || true
-            seen=$(grep -Ec '^SUPPORT_(COLD|FULL|LAB|CANDIDATE)_[A-Z0-9_]+' "$t/serial.log" || true)
-           fi
+           capture | tail -n "+$((seen+1))"
+           seen=$(capture | wc -l)
            sleep 10
           done
           code=0
           wait "$qpid" || code=$?
           qpid=''
-          if [[ -e "$t/serial.log" ]]; then
-           grep -E '^SUPPORT_(COLD|FULL|LAB|CANDIDATE)_[A-Z0-9_]+' "$t/serial.log" | tr -d '\r' | sort -u || true
+          capture | sort -u
+          echo "SUPPORT_COLD_QEMU_EXIT=$code"
+          echo "SUPPORT_COLD_SERIAL_BYTES=$(wc -c < "$t/serial.log")"
+          if [[ $code -ne 0 ]] || ! grep -q 'SUPPORT_COLD_BOOT_AND_BROWSER=PASS' "$t/serial.log"; then
+           grep -Ei 'qemu-system|failed to run module|error running|kernel panic|failed to start|SUPPORT_COLD_SETUP_FAILED|^(E:|Err:)|permission denied|no such file|syntax error|not found|apt-get|booting from' "$t/qemu.log" "$t/serial.log" | cut -c 1-270 | tail -28 || true
+           exit 1
           fi
-          if [[ $code -ne 0 ]]; then grep -iE '^qemu:|^qemu-system-x86_64:' "$t/qemu.log" | head -12; exit "$code"; fi
-          test -e "$t/serial.log"
-          grep -q '^SUPPORT_COLD_BOOT_AND_BROWSER=PASS' "$t/serial.log"
           echo SUPPORT_COLD_GUEST_SHUTDOWN=PASS
