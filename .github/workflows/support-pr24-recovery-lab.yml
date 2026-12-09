@@ -289,6 +289,7 @@ jobs:
           
           # One disposable GitHub-hosted machine; only lab volumes, loopback, and random fixture data.
           # Run the verified browser matrix again after recovery, without re-seeding the databases.
+          command -v gpg >/dev/null
           contract_start=$(date +%s)
           receipt="$p/recovery-receipt"
           openssl rand -hex 24 > "$receipt"
@@ -303,7 +304,7 @@ jobs:
           bootstrap_json="$p/bao-bootstrap.json"
           bao_authenticated() {
             local material="$1"; shift
-            python3 -c 'import json,sys;print("header = \\"X-Vault-Token: "+json.load(open(sys.argv[1]))["root_token"]+"\\"")' "$material" |
+            python3 -c 'import json,sys; print("header = " + json.dumps("X-Vault-Token: " + json.load(open(sys.argv[1]))["root_token"]))' "$material" |
               curl --config - --noproxy '*' --cacert "$cert" --max-time 45 -fsS "$@"
           }
           unseal() {
@@ -312,8 +313,10 @@ jobs:
             wait_http 200 "$bao/v1/sys/health"
           }
           bao_authenticated "$bootstrap_json" -X POST -H 'Content-Type: application/json' -d '{"type":"kv","options":{"version":"2"}}' "$bao/v1/sys/mounts/lab-only" >/dev/null
+          echo SUPPORT_RECOVERY_BAO_FIXTURE_MOUNT=PASS
           python3 -c 'import json,sys;print(json.dumps({"data":{"synthetic_receipt":open(sys.argv[1]).read().strip()}}))' "$receipt" > "$p/bao-receipt.json"
           bao_authenticated "$bootstrap_json" -X POST -H 'Content-Type: application/json' --data-binary "@$p/bao-receipt.json" "$bao/v1/lab-only/data/checkpoint" >/dev/null
+          echo SUPPORT_RECOVERY_BAO_FIXTURE_WRITE=PASS
           kill "$panel_pid"
           wait "$panel_pid" || true
           panel_pid=''
