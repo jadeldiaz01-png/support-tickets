@@ -364,7 +364,8 @@ jobs:
                 [Service]
                 Type=oneshot
                 ExecStart=/bin/bash /root/support24/verify.sh
-                TimeoutStartSec=7min
+                TimeoutStartSec=9min
+                TimeoutStopSec=45s
                 [Install]
                 WantedBy=multi-user.target
                 UNIT
@@ -380,62 +381,131 @@ jobs:
                 #!/bin/bash
                 set -Eeuo pipefail
                 umask 077
-                exec > >(tee -a /var/log/support24-cold-verify.log /dev/ttyS0) 2>&1
-                trap 'echo SUPPORT_COLD_FAILED_LINE=$LINENO; (sleep 4; systemctl --no-block poweroff) >/dev/null 2>&1 &' ERR
-                initial=$(cat /var/lib/support24/initial-boot)
-                second=$(cat /proc/sys/kernel/random/boot_id)
-                test "$initial" != "$second"
-                echo "SUPPORT_COLD_BOOT_ID_FINAL=$second"
+                exec 3>/dev/ttyS0
+                exec >>/var/log/support24-cold-verify.log 2>&1
+                phase=BOOT_ID
+                u=jadel-support-staging-panel.service
                 b=/var/lib/support24
+                checkpoint() { printf 'SUPPORT_COLD_%s=%s\n' "$1" "$2" >&3; }
+                begin() { phase="$1"; checkpoint "${phase}_CHECK" BEGIN; }
+                pass() { checkpoint "${phase}_CHECK" PASS; }
+                finish() {
+                  local code="$1" state key val
+                  trap - EXIT TERM
+                  set +e
+                  checkpoint VERIFY_EXIT "$code"
+                  if ((code)); then checkpoint FAILED_PHASE "$phase"; fi
+                  state=$(timeout 5 systemctl show "$u" --property=ActiveState,SubState,Result,NRestarts 2>/dev/null)
+                  while IFS='=' read -r key val; do
+                    case "$key" in ActiveState|SubState|Result|NRestarts)
+                      if [[ "$val" =~ ^[a-z0-9-]+$ ]]; then checkpoint "UNIT_${key^^}" "$val"; fi;;
+                    esac
+                  done <<< "$state"
+                  if [[ -n "${cert:-}" ]]; then
+                    status FINAL_BAO "$bao/v1/sys/health"
+                    status FINAL_API "$ready"
+                    status FINAL_IDP "$discovery"
+                    status FINAL_PANEL "$panel"
+                  fi
+                  timeout 4 sync || :
+                  systemctl --no-block poweroff
+                  exit "$code"
+                }
+                trap 'finish "$?"' EXIT
+                trap 'exit 124' TERM
+                begin BOOT_ID
+                initial=$(cat "$b/initial-boot")
+                second=$(cat /proc/sys/kernel/random/boot_id)
+                test -n "$initial" && test -n "$second" && test "$initial" != "$second" || exit 31
+                checkpoint BOOT_ID_FINAL "$second"
+                pass
+                begin EXACT_SHA
                 tmp=$(cat "$b/fixture-location")
                 cd "$tmp/src"
                 head=$(git rev-parse HEAD)
                 test "$head" = a93e272f70afeb9d3802abc80e2ae37f44011407
-                echo "SUPPORT_COLD_SHA_AFTER_REBOOT=$head"
-                cmp ops/private-staging/recovery/jadel-support-staging-panel.service /etc/systemd/system/jadel-support-staging-panel.service
+                checkpoint SHA_AFTER_REBOOT "$head"
+                pass
+                begin UNIT_MATCH
+                cmp -s ops/private-staging/recovery/"$u" /etc/systemd/system/"$u"
+                test "$(systemctl is-enabled "$u")" = enabled
+                pass
                 p="$PWD/private"
                 cert="$p/tls/ca.crt"
                 bao=https://localhost:18200
                 panel=https://localhost:18502/_stcore/health
                 ready=http://127.0.0.1:18080/health/ready
                 discovery=https://localhost:18443/realms/support-staging/.well-known/openid-configuration
-                http() { curl --noproxy '*' --cacert "$cert" -s -o /dev/null -w '%{http_code}' --max-time 3 "$1" || :; }
-                wait_http() {
-                  local expected="$1" url="$2"
-                  for _ in $(seq 1 70); do [[ "$(http "$url")" != "$expected" ]] || return 0; sleep 2; done
-                  return 1
+                anonymous='http://127.0.0.1:18080/v1/dashboards/tickets/summary?start=2026-12-01&end=2026-12-09'
+                http() {
+                  local code rc=0
+                  code=$(curl --noproxy '*' --cacert "$cert" -s -o /dev/null -w '%{http_code}' --max-time 3 "$1") || rc=$?
+                  if ((rc == 7)); then printf CONNECT_REFUSED
+                  elif ((rc)); then printf 'CURL_%d' "$rc"
+                  elif [[ "$code" =~ ^[1-5][0-9]{2}$ ]]; then printf '%s' "$code"
+                  else printf UNKNOWN; fi
                 }
-                wait_http 503 "$bao/v1/sys/health"
-                wait_http 200 "$ready"
-                wait_http 200 "$discovery"
-                u=jadel-support-staging-panel.service
-                systemctl is-enabled "$u" | grep -qx enabled
-                for _ in $(seq 1 38); do
+                status() { checkpoint "$1" "$(http "$2")"; }
+                check_http() {
+                  local expect="$2" url="$3" budget="$4" code last='' deadline
+                  begin "$1"
+                  deadline=$((SECONDS + budget))
+                  while :; do
+                    code=$(http "$url")
+                    if [[ "$code" != "$last" ]]; then checkpoint "${phase}_HTTP" "$code"; last="$code"; fi
+                    if [[ "$code" == "$expect" ]]; then pass; return 0; fi
+                    ((SECONDS < deadline)) || return 1
+                    sleep 2
+                  done
+                }
+                check_http BAO_SEALED 503 "$bao/v1/sys/health" 60
+                check_http API_READY 200 "$ready" 60
+                check_http IDP_READY 200 "$discovery" 60
+                begin PANEL_PRESTART_DENIED
+                deadline=$((SECONDS+75))
+                while :; do
                   journalctl -b -u "$u" --no-pager -o cat > "$b/current-panel-journal"
-                  grep -qx SUPPORT_STAGING_DEPENDENCIES_UNAVAILABLE "$b/current-panel-journal" && break
+                  grep -Fxq SUPPORT_STAGING_DEPENDENCIES_UNAVAILABLE "$b/current-panel-journal" && break
+                  ((SECONDS < deadline)) || exit 32
                   sleep 2
                 done
-                grep -qx SUPPORT_STAGING_DEPENDENCIES_UNAVAILABLE "$b/current-panel-journal"
-                test "$(http "$bao/v1/sys/health")" = 503
-                test "$(http "$ready")" = 200
-                test "$(http "$discovery")" = 200
-                test "$(http "$panel")" = 000
-                echo SUPPORT_COLD_PANEL_REFUSED_WHILE_SEALED=PASS
+                pass
+                # Check dependencies again at the time of the negative panel probe. Never unseal on a partial result.
+                check_http BAO_STILL_SEALED 503 "$bao/v1/sys/health" 0
+                check_http API_STILL_READY 200 "$ready" 0
+                check_http IDP_STILL_READY 200 "$discovery" 0
+                check_http PANEL_REFUSED CONNECT_REFUSED "$panel" 0
+                checkpoint PANEL_REFUSED_WHILE_SEALED PASS
+                begin REQUEST_UNSEAL
                 python3 -c 'import json,sys; print(json.dumps({"key":json.load(open(sys.argv[1]))["keys_base64"][0]}))' "$p/bao-bootstrap.json" |
                   curl --noproxy '*' --cacert "$cert" --max-time 12 -fsS -H 'Content-Type: application/json' --data-binary @- "$bao/v1/sys/unseal" > /dev/null
-                wait_http 200 "$bao/v1/sys/health"
-                echo SUPPORT_COLD_LAB_UNSEALED=PASS
-                # No systemctl start/restart: the original, exact unit must recover on its configured retry.
-                wait_http 200 "$panel"
-                systemctl is-active "$u" | grep -qx active
-                echo SUPPORT_COLD_SYSTEMD_AUTO_RECOVERY=PASS
-                test "$(http 'http://127.0.0.1:18080/v1/dashboards/tickets/summary?start=2026-12-01&end=2026-12-09')" = 401
+                pass
+                check_http BAO_UNSEALED 200 "$bao/v1/sys/health" 30
+                checkpoint LAB_UNSEALED PASS
+                # Do not start/restart the panel manually: exercise the exact unit's automatic retry.
+                check_http PANEL_RECOVERED 200 "$panel" 75
+                begin PANEL_ACTIVE
+                test "$(systemctl is-active "$u")" = active
+                pass
+                checkpoint SYSTEMD_AUTO_RECOVERY PASS
+                check_http ANON_DENIED 401 "$anonymous" 0
+                begin BROWSER
                 export PLAYWRIGHT_BROWSERS_PATH=/var/lib/support24/browsers
-                /opt/jadel-support-staging-frontend/venv/bin/python "$tmp/browser-test.py" "$p" | sed 's/^SUPPORT_FULL_BROWSER_/SUPPORT_COLD_BROWSER_/'
-                echo SUPPORT_COLD_BOOT_AND_BROWSER=PASS
-                sync
-                sleep 2
-                systemctl --no-block poweroff
+                if timeout --kill-after=5s 75s /opt/jadel-support-staging-frontend/venv/bin/python "$tmp/browser-test.py" "$p" >"$b/post-boot-browser.log" 2>&1; then
+                  br=0
+                else
+                  br=$?
+                fi
+                while IFS= read -r marker; do
+                  printf '%s\n' "${marker/SUPPORT_FULL_BROWSER_/SUPPORT_COLD_BROWSER_}" >&3
+                done < <(grep -Ex 'SUPPORT_FULL_BROWSER_[A-Z0-9_]+=[A-Za-z0-9_.:-]+' "$b/post-boot-browser.log" || true)
+                checkpoint BROWSER_EXIT "$br"
+                test "$br" = 0
+                for profile in LAB_A LAB_B LAB_AGENT; do
+                  grep -Fxq "SUPPORT_FULL_BROWSER_${profile}=PASS" "$b/post-boot-browser.log"
+                done
+                pass
+                checkpoint BOOT_AND_BROWSER PASS
           runcmd:
             - [bash, /root/support24/setup.sh]
           CFGCLOUD
@@ -450,7 +520,7 @@ jobs:
            -drive "if=virtio,format=qcow2,file=$t/guest.qcow2" -drive "media=cdrom,readonly=on,file=$t/seed.iso" > "$t/qemu.log" 2>&1 &
           qpid=$!
           capture() {
-            grep -Eo 'SUPPORT_(COLD|FULL|LAB|CANDIDATE)_[A-Z0-9_]+(=[a-zA-Z0-9_.:]+)?' "$t/serial.log" || true
+            grep -Eo 'SUPPORT_(COLD|FULL|LAB|CANDIDATE)_[A-Z0-9_]+(=[a-zA-Z0-9_.:-]+)?' "$t/serial.log" || true
           }
           seen=0
           while kill -0 "$qpid" 2>/dev/null; do
@@ -465,7 +535,7 @@ jobs:
           echo "SUPPORT_COLD_QEMU_EXIT=$code"
           echo "SUPPORT_COLD_SERIAL_BYTES=$(wc -c < "$t/serial.log")"
           if [[ $code -ne 0 ]] || ! grep -q 'SUPPORT_COLD_BOOT_AND_BROWSER=PASS' "$t/serial.log"; then
-           grep -Ei 'qemu-system|failed to run module|error running|kernel panic|failed to start|SUPPORT_COLD_SETUP_FAILED|^(E:|Err:)|permission denied|no such file|syntax error|not found|apt-get|booting from' "$t/qemu.log" "$t/serial.log" | cut -c 1-270 | tail -28 || true
+           echo SUPPORT_COLD_REQUIRED_FINAL_MARKER_MISSING_OR_QEMU_FAILED=FAIL
            exit 1
           fi
           echo SUPPORT_COLD_GUEST_SHUTDOWN=PASS
