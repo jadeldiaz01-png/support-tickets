@@ -1,0 +1,352 @@
+name: Support PR24 isolated OCI rollback drill
+on:
+  push:
+    branches: [lab/support-pr24-digest-20261209]
+    paths: ['.github/workflows/support-pr24-digest-lab.yml']
+permissions:
+  contents: read
+jobs:
+  rollback:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Recover the previous API by digest and recheck synthetic tenant isolation
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(uname -m)" = x86_64
+          source /etc/os-release
+          test "$ID:$VERSION_ID" = ubuntu:24.04
+          docker version --format 'DOCKER={{.Server.Version}}'
+          docker compose version
+          tmp=$(mktemp -d "${RUNNER_TEMP:?}/support-native.XXXXXX")
+          head=a93e272f70afeb9d3802abc80e2ae37f44011407
+          git init -q "$tmp/src"
+          git -C "$tmp/src" remote add origin https://github.com/jadeldiaz01-png/support-tickets.git
+          git -C "$tmp/src" fetch -q --depth 1 origin "$head"
+          git -C "$tmp/src" checkout -q --detach FETCH_HEAD
+          cd "$tmp/src"
+          test "$(git rev-parse HEAD)" = "$head"
+          test "$(git rev-parse 'HEAD^{tree}')" = 17c12b62ef9c90893df063244be9ef52fc69eb15
+          echo "SUPPORT_CANDIDATE_SHA=$head"
+          install -d -m 0700 "$PWD/private"
+          openssl rand -hex 32 > "$PWD/private/postgres-owner.password"
+          openssl rand -hex 32 > "$PWD/private/keycloak-postgres-owner.password"
+          touch "$PWD/private/keycloak.env"
+          export SUPPORT_BACKEND_CHECKOUT="$PWD" SUPPORT_STAGE_PRIVATE_DIR="$PWD/private"
+          d() { docker compose --project-name support-pr24-native-lab -f ops/private-staging/compose.dependencies.yaml "$@"; }
+          cleanup() { d down --volumes --remove-orphans > /dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          p="$SUPPORT_STAGE_PRIVATE_DIR"
+          install -d -m 0755 "$p/tls" "$p/tls/idp" "$p/tls/bao" "$p/bao-config" "$p/realm-import"
+          cp ops/private-staging/openbao-server.hcl "$p/bao-config/server.hcl"
+          chmod 0644 "$p/bao-config/server.hcl"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=Support24 synthetic CA' -keyout "$p/ca.key" -out "$p/tls/ca.crt" >/dev/null 2>&1
+          chmod 0644 "$p/tls/ca.crt"
+          for pair in 'idp support-idp' 'bao support-secrets'; do
+            read -r name dns <<< "$pair"
+            openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$dns" -keyout "$p/tls/$name/$name.key" -out "$p/$name.csr" >/dev/null 2>&1
+            printf 'subjectAltName=DNS:%s,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' "$dns" > "$p/cert.ext"
+            openssl x509 -req -days 2 -sha256 -in "$p/$name.csr" -CA "$p/tls/ca.crt" -CAkey "$p/ca.key" -CAcreateserial -extfile "$p/cert.ext" -out "$p/tls/$name/$name.crt" >/dev/null 2>&1
+            chmod 0644 "$p/tls/$name/$name.crt"
+          done
+          printf '%s\n' 'LAB_PINNED_IMAGES_PULL_BEGIN'
+          timeout 300 docker compose -f ops/private-staging/compose.dependencies.yaml pull --quiet
+          echo "LAB_PINNED_DEPENDENCIES_PULLED"
+          for img in $(d config --images | sort -u); do docker image inspect "$img" --format 'IMAGE={{.Id}} USER={{.Config.User}}'; done
+          bao_image=$(d config --images | grep /openbao/)
+          # Resolve image's default numeric or named identity without changing the image.
+          bao_uid=$(docker run --rm --network none --entrypoint /bin/sh "$bao_image" -c 'id -u')
+          sudo chown "$bao_uid" "$p/tls/bao/bao.key"
+          sudo chown 1000 "$p/tls/idp/idp.key"
+          idp_pass=$(openssl rand -hex 24)
+          echo "::add-mask::$idp_pass"
+          printf 'KC_DB_PASSWORD=%s\n' "$idp_pass" > "$p/keycloak.env"
+          CLIENT_SECRET=$(openssl rand -hex 24) python3 - "$p" <<'PY'
+          import datetime,json,os,secrets,sys,uuid
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          data=json.loads(Path("ops/private-staging/support-staging-realm.json").read_text())
+          data["clients"][0]["secret"]=os.environ["CLIENT_SECRET"]
+          password=secrets.token_hex(24)
+          (root/"fixture-password.txt").write_text(password)
+          ta,tb=[uuid.uuid4() for _ in range(2)]
+          accounts=[("lab-a",ta,"SUPERVISOR"),("lab-b",tb,"SUPERVISOR"),("lab-agent",ta,"SUPPORT_AGENT")]
+          users=[]
+          sql=["BEGIN;"]
+          for tenant,slug,count in [(ta,"synthetic-a",2),(tb,"synthetic-b",3)]:
+              sql.append(f"INSERT INTO tenants(id,slug) VALUES ('{tenant}','{slug}');")
+              for i in range(count):
+                  tid=uuid.uuid4()
+                  sql.append(f"INSERT INTO tickets(id,tenant_id,idempotency_key,subject,status,priority,created_at) VALUES ('{tid}','{tenant}','{tid}','synthetic ticket','OPEN','LOW',date_trunc('day',now() at time zone 'UTC') at time zone 'UTC' - interval '1 day');")
+          for name,tenant,role in accounts:
+              uid=uuid.uuid4()
+              users.append(dict(id=str(uid),username=name,enabled=True,firstName="Synthetic",lastName="Lab",email=name+"@example.invalid",emailVerified=True,
+                  credentials=[dict(type="password",value=password,temporary=False)],attributes={"tenant_id":[str(tenant)],"support_role":[role]}))
+              sql.append(f"INSERT INTO users(id,tenant_id,external_subject,role) VALUES ('{uid}','{tenant}','{uid}','{role}');")
+          data["users"]=users
+          (root/"seed.sql").write_text("\n".join(sql+["COMMIT;"])+"\n")
+          out=root/"realm-import/support-staging-realm.json"
+          out.write_text(json.dumps(data))
+          out.chmod(0o640)
+          PY
+          chmod 0644 policy/support.rego ops/private-staging/opa-config.yaml
+          sudo chown 1000 "$p/realm-import/support-staging-realm.json"
+          printf '::add-mask::%s\n' "$(cat "$p/fixture-password.txt")"
+          d up -d --pull never support-db oidc-db opa support-secrets
+          for _ in $(seq 1 65); do
+            if d exec -T support-db pg_isready -U support_stage_owner -d postgres >/dev/null && d exec -T oidc-db pg_isready -U support_oidc_owner -d postgres >/dev/null; then break; fi
+            sleep 2
+          done
+          d exec -T support-db pg_isready -U support_stage_owner -d postgres
+          d exec -T oidc-db pg_isready -U support_oidc_owner -d postgres
+          d exec -T oidc-db psql -Xq -v ON_ERROR_STOP=1 -U support_oidc_owner -d postgres < ops/private-staging/keycloak-db-bootstrap.sql
+          printf "ALTER ROLE support_oidc_stage LOGIN PASSWORD '%s';\n" "$idp_pass" | d exec -T oidc-db psql -Xq -v ON_ERROR_STOP=1 -U support_oidc_owner -d support_oidc_stage
+          d up -d --pull never support-idp
+          cert="$p/tls/ca.crt"
+          printf "%s\n" "SUPPORT_LAB_DB_BOTH_READY=PASS"
+          wait_http() {
+            local expected="$1" url="$2" code
+            for _ in $(seq 1 90); do
+              code=$(curl --noproxy '*' --cacert "$cert" -sS -o /dev/null -w '%{http_code}' --max-time 2 "$url" 2>/dev/null || true)
+              [[ "$code" == "$expected" ]] && return 0
+              sleep 2
+            done
+            return 1
+          }
+          bao=https://localhost:18200
+          wait_http 501 "$bao/v1/sys/health"
+          curl --noproxy '*' --cacert "$cert" --max-time 20 -fsS --header 'Content-Type: application/json' --data '{"secret_shares":1,"secret_threshold":1}' "$bao/v1/sys/init" > "$p/bao-bootstrap.json"
+          wait_http 503 "$bao/v1/sys/health"
+          printf '%s\n' 'LAB_OPENBAO_SEALED_HTTP=503'
+          if timeout 65 bash ops/private-staging/recovery/verify-local-dependencies.sh "$cert" > /tmp/start-gate.out 2>&1; then exit 41; fi
+          grep -qx SUPPORT_STAGING_DEPENDENCIES_UNAVAILABLE /tmp/start-gate.out
+          echo 'LAB_REPOSITORY_PRESTART_REFUSED=PASS'
+          python3 - "$p/bao-bootstrap.json" <<'PY' | curl --noproxy '*' --cacert "$cert" --max-time 8 -fsS --header 'Content-Type: application/json' --data-binary @- "$bao/v1/sys/unseal" >/dev/null
+          import json,sys
+          a=json.load(open(sys.argv[1]))
+          print(json.dumps({"key":a["keys_base64"][0]}))
+          PY
+          wait_http 200 "$bao/v1/sys/health"
+          echo 'LAB_OPENBAO_UNSEALED_HTTP=200'
+          discovery=https://localhost:18443/realms/support-staging/.well-known/openid-configuration
+          if ! wait_http 200 "$discovery"; then
+            echo 'SUPPORT_LAB_KEYCLOAK_DISCOVERY=FAIL'
+            d logs --no-color --tail 150 support-idp 2>&1 | grep -Eo 'SIGILL|SIGSEGV|OutOfMemoryError|Permission denied|Connection refused' | sort -u || true
+            exit 28
+          fi
+          curl --noproxy '*' --cacert "$cert" --max-time 8 -fsS "$discovery" | python3 -c 'import json,sys; assert json.load(sys.stdin)["issuer"]=="https://localhost:18443/realms/support-staging"'
+          echo 'SUPPORT_LAB_KEYCLOAK_DISCOVERY=PASS'
+          opa_ip=$(docker inspect "$(d ps -q opa)" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+          curl --noproxy '*' --max-time 8 -fsS --header 'Content-Type: application/json' --data '{"input":{}}' "http://$opa_ip:8181/v1/data/support/authz/allow" | python3 -c 'import json,sys; assert json.load(sys.stdin)=={"result":False}'
+          echo 'SUPPORT_LAB_OPA_DEFAULT_DENY=PASS'
+          echo 'SUPPORT_LAB_NATIVE_DEPENDENCIES=PASS' 
+          
+          cat > "$tmp/browser-test.py" <<'BROWSER'
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          import re
+          import sys
+          from playwright.sync_api import sync_playwright, expect
+          p = Path(sys.argv[1])
+          password = (p / 'fixture-password.txt').read_text()
+          pins = ','.join((p / 'spki.txt').read_text().split())
+          origins = {('https', 'localhost', 18502), ('https', 'localhost', 18443), ('wss', 'localhost', 18502)}
+          panel = 'https://localhost:18502'
+          phase = 'launch'
+          try:
+              with sync_playwright() as pw:
+                  browser = pw.chromium.launch(channel='chrome', headless=True, args=[
+                      '--no-proxy-server', '--disable-background-networking',
+                      '--ignore-certificate-errors-spki-list=' + pins])
+                  for account, expected in [('lab-a', 2), ('lab-b', 3), ('lab-agent', None)]:
+                      phase = account + ':anonymous'
+                      context = browser.new_context(service_workers='block')
+                      def local_only(route):
+                          u = urlsplit(route.request.url)
+                          if (u.scheme, u.hostname, u.port) in origins:
+                              route.continue_()
+                          else:
+                              route.abort()
+                      context.route('**/*', local_only)
+                      page = context.new_page()
+                      page.goto(panel, wait_until='domcontentloaded', timeout=25000)
+                      entry = page.get_by_role('button', name='Sign in to staging', exact=True)
+                      expect(entry).to_be_visible(timeout=20000)
+                      expect(page.get_by_text('Tickets created', exact=True)).to_have_count(0)
+                      phase = account + ':login'
+                      entry.click()
+                      expect(page).to_have_url(re.compile(r'^https://localhost:18443/realms/support-staging/'), timeout=25000)
+                      page.locator('#username').fill(account)
+                      page.locator('#password').fill(password)
+                      page.locator('#kc-login').click()
+                      expect(page).to_have_url(re.compile(r'^https://localhost:18502(?:/|$)'), timeout=30000)
+                      phase = account + ':aggregate'
+                      page.get_by_role('button', name='Load aggregate counts', exact=True).click(timeout=20000)
+                      if expected is None:
+                          expect(page.get_by_text('Staging data is unavailable. No demo data is substituted.', exact=True)).to_be_visible(timeout=20000)
+                          expect(page.get_by_text('Tickets created', exact=True)).to_have_count(0)
+                      else:
+                          expect(page.get_by_test_id('stMetricValue')).to_have_text(str(expected), timeout=20000)
+                      phase = account + ':logout'
+                      page.get_by_role('button', name='Sign out', exact=True).click(timeout=15000)
+                      expect(entry).to_be_visible(timeout=25000)
+                      page.reload(wait_until='domcontentloaded', timeout=20000)
+                      expect(entry).to_be_visible(timeout=20000)
+                      expect(page.get_by_text('Tickets created', exact=True)).to_have_count(0)
+                      context.close()
+                      print('SUPPORT_FULL_BROWSER_' + account.upper().replace('-', '_') + '=PASS', flush=True)
+                  browser.close()
+          except Exception as exc:
+              print(f'SUPPORT_FULL_BROWSER_FAILED={phase}:{type(exc).__name__}', file=sys.stderr, flush=True)
+              raise SystemExit(51) from None
+          BROWSER
+          export SUPPORT_STAGING_ENV_FILE="$p/support-api.env"
+          export SUPPORT_DB_FIXTURE_DIR="$p"
+          s() { docker compose --project-name support-pr24-full-api -f ops/staging/compose.yaml -f ops/private-staging/compose.api-overlay.yaml "$@"; }
+          panel_pid=''
+          cleanup_all() {
+            if [[ -n "$panel_pid" ]]; then kill "$panel_pid" 2>/dev/null || true; fi
+            s down --volumes --remove-orphans > /dev/null 2>&1 || true
+            cleanup
+          }
+          trap cleanup_all EXIT
+          
+          owner_pw=$(openssl rand -hex 24)
+          runtime_pw=$(openssl rand -hex 24)
+          echo "::add-mask::$owner_pw"
+          echo "::add-mask::$runtime_pw"
+          d exec -T support-db psql -Xq -v ON_ERROR_STOP=1 -U support_stage_owner -d postgres < ops/private-staging/support-db-bootstrap.sql
+          printf "ALTER ROLE support_stage_migrator LOGIN PASSWORD '%s';\nALTER ROLE support_stage_runtime LOGIN PASSWORD '%s';\n" "$owner_pw" "$runtime_pw" | d exec -T support-db psql -Xq -v ON_ERROR_STOP=1 -U support_stage_owner -d support_stage
+          printf 'DATABASE_URL_OWNER=postgresql+psycopg://support_stage_migrator:%s@support-db:5432/support_stage\n' "$owner_pw" > "$p/migration.env"
+          printf 'postgresql+psycopg://support_stage_runtime:%s@support-db:5432/support_stage\n' "$runtime_pw" | python3 ops/private-staging/render-runtime-env.py "$SUPPORT_STAGING_ENV_FILE"
+          s config --quiet
+          s build support-api > "$p/api-build.log" 2>&1 || { echo SUPPORT_FULL_BUILD_FAILED; grep -E 'ERROR:|^failed to solve:' "$p/api-build.log" | tail -5; exit 29; }
+          echo "SUPPORT_FULL_API_LAB_IMAGE_ID=$(docker image inspect jadel-support-api-staging:local --format '{{.Id}}')"
+          find migrations -type d -exec chmod 0755 {} +
+          find migrations -type f -exec chmod 0644 {} +
+          chmod 0644 alembic.ini
+          docker run --rm --network jadel-support-stage-backplane --env-file "$p/migration.env" --mount "type=bind,source=$PWD/migrations,target=/app/migrations,readonly" --mount "type=bind,source=$PWD/alembic.ini,target=/app/alembic.ini,readonly" jadel-support-api-staging:local python -m alembic upgrade head
+          # Run the exact staging grants as its migration owner without putting the password in command arguments.
+          { printf '%s\n' "$owner_pw"; cat ops/private-staging/support-api-grants.sql; } |
+            d exec -T support-db bash -c 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -h 127.0.0.1 -Xq -v ON_ERROR_STOP=1 -U support_stage_migrator -d support_stage -f /dev/stdin'
+          d exec -T support-db psql -XAtq -v ON_ERROR_STOP=1 -U support_stage_owner -d support_stage -c 'select version_num from alembic_version' | grep -qx '0006_tenant_fks'
+          d exec -T support-db psql -Xq -v ON_ERROR_STOP=1 -U support_stage_owner -d support_stage < "$p/seed.sql"
+          echo SUPPORT_FULL_MIGRATION_AND_FIXTURE=PASS
+          s up -d --no-build support-api
+          wait_http 200 http://127.0.0.1:18080/health/ready
+          curl --noproxy '*' --max-time 6 -fsS http://127.0.0.1:18080/health/ready | python3 -c 'import json,sys; assert json.load(sys.stdin)=={"status":"database-ready","production_authorized":"false"}'
+          code=$(curl --noproxy '*' --max-time 6 -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18080/v1/dashboards/tickets/summary?start=2026-12-01&end=2026-12-09')
+          test "$code" = 401
+          echo SUPPORT_FULL_API_READY_ANONYMOUS_DENIED=PASS
+          bash ops/private-staging/recovery/verify-local-dependencies.sh "$cert" | grep -qx SUPPORT_STAGING_DEPENDENCIES_READY
+          echo SUPPORT_FULL_PANEL_PRESTART=PASS
+          python3 -m venv "$tmp/panel-venv"
+          "$tmp/panel-venv/bin/pip" install --no-input --quiet --disable-pip-version-check -r requirements.txt 'playwright==1.57.0'
+          command -v google-chrome >/dev/null
+          install -d -m 0700 "$p/tls/panel"
+          panel_key="$p/tls/panel/panel.key"
+          panel_cert="$p/tls/panel/panel.crt"
+          openssl req -new -newkey rsa:2048 -nodes -subj '/CN=localhost' -keyout "$panel_key" -out "$p/panel.csr" >/dev/null 2>&1
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$p/panel.ext"
+          openssl x509 -req -days 2 -sha256 -in "$p/panel.csr" -CA "$cert" -CAkey "$p/ca.key" -CAcreateserial -extfile "$p/panel.ext" -out "$panel_cert" >/dev/null 2>&1
+          cookie_secret=$(openssl rand -hex 32)
+          echo "::add-mask::$cookie_secret"
+          python3 - "$p" "$cookie_secret" <<'PY'
+          import json,sys
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          client=json.loads((p/"realm-import/support-staging-realm.json").read_text())["clients"][0]
+          (p/"frontend-secrets.toml").write_text(
+              '[auth]\nredirect_uri="https://localhost:18502/oauth2callback"\n'
+              f'cookie_secret="{sys.argv[2]}"\nclient_id="{client["clientId"]}"\nclient_secret="{client["secret"]}"\n'
+              'server_metadata_url="https://localhost:18443/realms/support-staging/.well-known/openid-configuration"\n'
+              'expose_tokens=["access"]\n\n[auth.client_kwargs]\ncode_challenge_method="S256"\n'
+          )
+          PY
+          env -u ALL_PROXY -u HTTPS_PROXY -u HTTP_PROXY -u all_proxy -u https_proxy -u http_proxy \
+            SUPPORT_FRONTEND_ENV=staging SUPPORT_API_BASE_URL=http://127.0.0.1:18080 \
+            STREAMLIT_BROWSER_GATHER_USAGE_STATS=false SSL_CERT_FILE="$cert" REQUESTS_CA_BUNDLE="$cert" \
+            "$tmp/panel-venv/bin/streamlit" run streamlit_app.py --server.address=127.0.0.1 --server.port=18502 --server.headless=true \
+            --server.sslCertFile="$panel_cert" --server.sslKeyFile="$panel_key" --secrets.files="$p/frontend-secrets.toml" > "$p/panel.log" 2>&1 &
+          panel_pid=$!
+          wait_http 200 https://localhost:18502/_stcore/health
+          echo SUPPORT_FULL_PANEL_TLS=PASS
+          for leaf in "$panel_cert" "$p/tls/idp/idp.crt"; do
+            openssl x509 -in "$leaf" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A
+            echo
+          done > "$p/spki.txt"
+          "$tmp/panel-venv/bin/python" "$tmp/browser-test.py" "$p"
+          echo SUPPORT_FULL_NATIVE_APP_PANEL=PASS
+          # Registry is local to the disposable Actions VM. No remote push or deployed site.
+          registry_image=registry-1.docker.io/library/registry@sha256:5b12b22f21522fe69443079df04c0f3f42cb9977857f3c20404386652a6c6d8e
+          registry_container=support-pr24-loopback-registry
+          cleanup_digest() {
+            docker rm -f -v "$registry_container" >/dev/null 2>&1 || true
+            cleanup_all
+          }
+          trap cleanup_digest EXIT
+          docker run -d --name "$registry_container" --platform linux/amd64 --publish 127.0.0.1:15000:5000 "$registry_image" >/dev/null
+          wait_http 200 http://127.0.0.1:15000/v2/
+          repo=127.0.0.1:15000/support-api
+          old=95ed55ef28dba94a2e95c33b59131f95df84da3c
+          git fetch -q --depth 1 origin "$old"
+          test "$(git rev-parse FETCH_HEAD)" = "$old"
+          mkdir "$tmp/previous"
+          git archive "$old" | tar -xf - -C "$tmp/previous"
+          docker build --label "org.opencontainers.image.revision=$old" -f "$tmp/previous/Dockerfile.api" -t "$repo:previous" "$tmp/previous" > "$p/previous-build.log" 2>&1 || { echo SUPPORT_DIGEST_PREVIOUS_BUILD_FAILED; grep -E 'ERROR:|^failed to solve:' "$p/previous-build.log" | tail -5; exit 58; }
+          docker tag jadel-support-api-staging:local "$repo:candidate"
+          digest() {
+            local tag="$1" d
+            docker push "$repo:$tag" >/dev/null || return 1
+            d=$(curl --noproxy '*' --max-time 15 -fsS -H 'Accept: application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json' "http://127.0.0.1:15000/v2/support-api/manifests/$tag" | sha256sum | cut -d' ' -f1)
+            [[ "$d" =~ ^[a-f0-9]{64}$ ]]
+            docker pull "$repo@sha256:$d" >/dev/null || return 1
+            printf '%s@sha256:%s\n' "$repo" "$d"
+          }
+          previous_ref=$(digest previous)
+          candidate_ref=$(digest candidate)
+          test "$candidate_ref" != "$previous_ref"
+          echo "SUPPORT_DIGEST_PREVIOUS_SOURCE=$old"
+          echo "SUPPORT_DIGEST_PREVIOUS_REF=$previous_ref"
+          echo "SUPPORT_DIGEST_CANDIDATE_REF=$candidate_ref"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$previous_ref")" = "$old"
+          cat > "$p/digest-compose.yaml" <<'YAML'
+          services:
+            support-api:
+              image: ${SUPPORT_TEST_IMAGE_REF:?Expected immutable laboratory reference}
+              build: !reset null
+              pull_policy: never
+          YAML
+          switch() {
+            local ref="$1" expected
+            [[ "$ref" =~ ^127\.0\.0\.1:15000/support-api@sha256:[a-f0-9]{64}$ ]]
+            docker pull "$ref" >/dev/null || return 1
+            expected=$(docker image inspect "$ref" --format '{{.Id}}') || return 1
+            export SUPPORT_TEST_IMAGE_REF="$ref"
+            s -f "$p/digest-compose.yaml" up -d --no-build --force-recreate support-api || return 1
+            test "$(docker inspect "$(s ps -q support-api)" --format '{{.Config.Image}}')" = "$ref" || return 1
+            test "$(docker inspect "$(s ps -q support-api)" --format '{{.Image}}')" = "$expected" || return 1
+            wait_http 200 http://127.0.0.1:18080/health/ready || return 1
+          }
+          data_fingerprint() {
+           d exec -T support-db psql -XAtq -v ON_ERROR_STOP=1 -U support_stage_owner -d support_stage -c 'select version_num from alembic_version;select id,tenant_id,subject,status from tickets order by id;select id,tenant_id,role from users order by id' | sha256sum | cut -d' ' -f1
+          }
+          original=$(data_fingerprint)
+          switch "$candidate_ref"
+          active_before=$(s ps -q support-api)
+          bad="$repo@sha256:$(printf '%064d' 0)"
+          if switch "$bad" >/dev/null 2>&1; then exit 59; fi
+          test "$(s ps -q support-api)" = "$active_before"
+          echo SUPPORT_DIGEST_INVALID_REJECTED_CANDIDATE_UNTOUCHED=PASS
+          start=$(date +%s)
+          switch "$previous_ref"
+          echo SUPPORT_DIGEST_RESTORED_PREVIOUS_IMAGE=PASS
+          test "$(curl --noproxy '*' --max-time 5 -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18080/v1/dashboards/tickets/summary?start=2026-12-01&end=2026-12-09')" = 401
+          "$tmp/panel-venv/bin/python" "$tmp/browser-test.py" "$p" | sed 's/^SUPPORT_FULL_BROWSER_/SUPPORT_DIGEST_BROWSER_/'
+          test "$(data_fingerprint)" = "$original"
+          echo SUPPORT_DIGEST_MIGRATIONS_AND_FIXTURE_UNCHANGED=PASS
+          echo "SUPPORT_DIGEST_ROLLBACK_AND_BROWSER_SECONDS=$(( $(date +%s) - start ))"
+          echo SUPPORT_DIGEST_ROLLBACK=PASS
