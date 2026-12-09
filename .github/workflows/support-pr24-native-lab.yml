@@ -1,0 +1,125 @@
+name: Support PR24 native boot laboratory
+on:
+  push:
+    branches: [lab/support-pr24-native-20261209]
+    paths: ['.github/workflows/support-pr24-native-lab.yml']
+permissions:
+  contents: read
+jobs:
+  native-dependencies:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Start pinned synthetic dependencies and verify Keycloak
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test "$(uname -m)" = x86_64
+          source /etc/os-release
+          test "$ID:$VERSION_ID" = ubuntu:24.04
+          docker version --format 'DOCKER={{.Server.Version}}'
+          docker compose version
+          tmp=$(mktemp -d "${RUNNER_TEMP:?}/support-native.XXXXXX")
+          head=a93e272f70afeb9d3802abc80e2ae37f44011407
+          git init -q "$tmp/src"
+          git -C "$tmp/src" remote add origin https://github.com/jadeldiaz01-png/support-tickets.git
+          git -C "$tmp/src" fetch -q --depth 1 origin "$head"
+          git -C "$tmp/src" checkout -q --detach FETCH_HEAD
+          cd "$tmp/src"
+          test "$(git rev-parse HEAD)" = "$head"
+          test "$(git rev-parse 'HEAD^{tree}')" = 17c12b62ef9c90893df063244be9ef52fc69eb15
+          echo "SUPPORT_CANDIDATE_SHA=$head"
+          install -d -m 0700 "$PWD/private"
+          openssl rand -hex 32 > "$PWD/private/postgres-owner.password"
+          openssl rand -hex 32 > "$PWD/private/keycloak-postgres-owner.password"
+          touch "$PWD/private/keycloak.env"
+          export SUPPORT_BACKEND_CHECKOUT="$PWD" SUPPORT_STAGE_PRIVATE_DIR="$PWD/private"
+          d() { docker compose --project-name support-pr24-native-lab -f ops/private-staging/compose.dependencies.yaml "$@"; }
+          cleanup() { d down --volumes --remove-orphans > /dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          p="$SUPPORT_STAGE_PRIVATE_DIR"
+          install -d -m 0755 "$p/tls" "$p/tls/idp" "$p/tls/bao" "$p/bao-config" "$p/realm-import"
+          cp ops/private-staging/openbao-server.hcl "$p/bao-config/server.hcl"
+          chmod 0644 "$p/bao-config/server.hcl"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=Support24 synthetic CA' -keyout "$p/ca.key" -out "$p/tls/ca.crt" >/dev/null 2>&1
+          chmod 0644 "$p/tls/ca.crt"
+          for pair in 'idp support-idp' 'bao support-secrets'; do
+            read -r name dns <<< "$pair"
+            openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$dns" -keyout "$p/tls/$name/$name.key" -out "$p/$name.csr" >/dev/null 2>&1
+            printf 'subjectAltName=DNS:%s,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' "$dns" > "$p/cert.ext"
+            openssl x509 -req -days 2 -sha256 -in "$p/$name.csr" -CA "$p/tls/ca.crt" -CAkey "$p/ca.key" -CAcreateserial -extfile "$p/cert.ext" -out "$p/tls/$name/$name.crt" >/dev/null 2>&1
+            chmod 0644 "$p/tls/$name/$name.crt"
+          done
+          printf '%s\n' 'LAB_PINNED_IMAGES_PULL_BEGIN'
+          timeout 300 docker compose -f ops/private-staging/compose.dependencies.yaml pull --quiet
+          echo "LAB_PINNED_DEPENDENCIES_PULLED"
+          for img in $(d config --images | sort -u); do docker image inspect "$img" --format 'IMAGE={{.Id}} USER={{.Config.User}}'; done
+          bao_image=$(d config --images | grep /openbao/)
+          # Resolve image's default numeric or named identity without changing the image.
+          bao_uid=$(docker run --rm --network none --entrypoint /bin/sh "$bao_image" -c 'id -u')
+          sudo chown "$bao_uid" "$p/tls/bao/bao.key"
+          sudo chown 1000 "$p/tls/idp/idp.key"
+          idp_pass=$(openssl rand -hex 24)
+          echo "::add-mask::$idp_pass"
+          printf 'KC_DB_PASSWORD=%s\n' "$idp_pass" > "$p/keycloak.env"
+          CLIENT_SECRET=$(openssl rand -hex 24) python3 - "$p" <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          data=json.loads(Path("ops/private-staging/support-staging-realm.json").read_text())
+          data["clients"][0]["secret"]=os.environ["CLIENT_SECRET"]
+          out=root/"realm-import/support-staging-realm.json"
+          out.write_text(json.dumps(data))
+          out.chmod(0o644)
+          PY
+          chmod 0644 policy/support.rego ops/private-staging/opa-config.yaml
+          d up -d --pull never support-db oidc-db opa support-secrets
+          for _ in $(seq 1 65); do
+            if d exec -T support-db pg_isready -U support_stage_owner -d postgres >/dev/null && d exec -T oidc-db pg_isready -U support_oidc_owner -d postgres >/dev/null; then break; fi
+            sleep 2
+          done
+          d exec -T support-db pg_isready -U support_stage_owner -d postgres
+          d exec -T oidc-db pg_isready -U support_oidc_owner -d postgres
+          d exec -T oidc-db psql -Xq -v ON_ERROR_STOP=1 -U support_oidc_owner -d postgres < ops/private-staging/keycloak-db-bootstrap.sql
+          printf "ALTER ROLE support_oidc_stage LOGIN PASSWORD '%s';\n" "$idp_pass" | d exec -T oidc-db psql -Xq -v ON_ERROR_STOP=1 -U support_oidc_owner -d support_oidc_stage
+          d up -d --pull never support-idp
+          cert="$p/tls/ca.crt"
+          printf "%s\n" "SUPPORT_LAB_DB_BOTH_READY=PASS"
+          wait_http() {
+            local expected="$1" url="$2" code
+            for _ in $(seq 1 90); do
+              code=$(curl --noproxy '*' --cacert "$cert" -sS -o /dev/null -w '%{http_code}' --max-time 2 "$url" 2>/dev/null || true)
+              [[ "$code" == "$expected" ]] && return 0
+              sleep 2
+            done
+            return 1
+          }
+          bao=https://localhost:18200
+          wait_http 501 "$bao/v1/sys/health"
+          curl --noproxy '*' --cacert "$cert" --max-time 20 -fsS --header 'Content-Type: application/json' --data '{"secret_shares":1,"secret_threshold":1}' "$bao/v1/sys/init" > "$p/bao-bootstrap.json"
+          wait_http 503 "$bao/v1/sys/health"
+          printf '%s\n' 'LAB_OPENBAO_SEALED_HTTP=503'
+          if timeout 65 bash ops/private-staging/recovery/verify-local-dependencies.sh "$cert" > /tmp/start-gate.out 2>&1; then exit 41; fi
+          grep -qx SUPPORT_STAGING_DEPENDENCIES_UNAVAILABLE /tmp/start-gate.out
+          echo 'LAB_REPOSITORY_PRESTART_REFUSED=PASS'
+          python3 - "$p/bao-bootstrap.json" <<'PY' | curl --noproxy '*' --cacert "$cert" --max-time 8 -fsS --header 'Content-Type: application/json' --data-binary @- "$bao/v1/sys/unseal" >/dev/null
+          import json,sys
+          a=json.load(open(sys.argv[1]))
+          print(json.dumps({"key":a["keys_base64"][0]}))
+          PY
+          wait_http 200 "$bao/v1/sys/health"
+          echo 'LAB_OPENBAO_UNSEALED_HTTP=200'
+          discovery=https://localhost:18443/realms/support-staging/.well-known/openid-configuration
+          if ! wait_http 200 "$discovery"; then
+            echo 'SUPPORT_LAB_KEYCLOAK_DISCOVERY=FAIL'
+            d logs --no-color --tail 150 support-idp 2>&1 | grep -Eo 'SIGILL|SIGSEGV|OutOfMemoryError|Permission denied|Connection refused' | sort -u || true
+            exit 28
+          fi
+          curl --noproxy '*' --cacert "$cert" --max-time 8 -fsS "$discovery" | python3 -c 'import json,sys; assert json.load(sys.stdin)["issuer"]=="https://localhost:18443/realms/support-staging"'
+          echo 'SUPPORT_LAB_KEYCLOAK_DISCOVERY=PASS'
+          opa_ip=$(docker inspect "$(d ps -q opa)" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+          curl --noproxy '*' --max-time 8 -fsS --header 'Content-Type: application/json' --data '{"input":{}}' "http://$opa_ip:8181/v1/data/support/authz/allow" | python3 -c 'import json,sys; assert json.load(sys.stdin)=={"result":False}'
+          echo 'SUPPORT_LAB_OPA_DEFAULT_DENY=PASS'
+          echo 'SUPPORT_LAB_NATIVE_DEPENDENCIES=PASS' 
