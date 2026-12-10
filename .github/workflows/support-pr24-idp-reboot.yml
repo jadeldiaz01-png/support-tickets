@@ -1,0 +1,235 @@
+name: Support PR24 focused Keycloak cold boot diagnosis
+on:
+  push:
+    branches: [lab/support-pr24-idp-reboot-20261210]
+    paths: ['.github/workflows/support-pr24-idp-reboot.yml']
+permissions:
+  contents: read
+jobs:
+  keycloak-cold:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 19
+    steps:
+      - name: Measure only PostgreSQL login and certificate-verified discovery after boot
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test -c /dev/kvm
+          sudo test -r /dev/kvm && sudo test -w /dev/kvm
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends cloud-image-utils qemu-utils qemu-system-x86 e2fsprogs >/dev/null
+          t=$(mktemp -d "${RUNNER_TEMP:?}/support24-idp.XXXXXX")
+          trap 'rm -rf -- "$t"' EXIT
+          cd "$t"
+          base=https://cloud-images.ubuntu.com/noble/current
+          curl --proto '=https' --tlsv1.2 --retry 2 -fsSLO "$base/noble-server-cloudimg-amd64.img"
+          curl --proto '=https' --tlsv1.2 --retry 2 -fsSLO "$base/SHA256SUMS"
+          grep -E '[ *]noble-server-cloudimg-amd64\.img$' SHA256SUMS | sha256sum --strict -c -
+          qemu-img create -q -f qcow2 -F qcow2 -b "$t/noble-server-cloudimg-amd64.img" guest.qcow2
+          qemu-img resize -q guest.qcow2 20G
+          truncate -s 192M evidence.raw
+          mkfs.ext4 -q -F -L SUPPORT24LOG evidence.raw
+          cat > user-data <<'CLOUD_SEED'
+          #cloud-config
+          ssh_pwauth: false
+          disable_root: true
+          write_files:
+            - path: /root/support24/idp-setup.sh
+              permissions: '0700'
+              content: |
+                #!/bin/bash
+                set -Eeuo pipefail
+                umask 077
+                exec > >(tee -a /var/log/support24-idp-setup.log /dev/ttyS0) 2>&1
+                trap 'echo SUPPORT_IDP_SETUP_ERROR_LINE=$LINENO; systemctl --no-block poweroff' ERR
+                base=/var/lib/support24
+                install -d -m 0700 "$base"
+                install -d -m 2755 -g systemd-journal /var/log/journal
+                printf '%s\n' 'LABEL=SUPPORT24LOG /var/log/journal ext4 defaults,nosuid,nodev,noexec,x-systemd.device-timeout=15s 0 2' >> /etc/fstab
+                mount /var/log/journal
+                chgrp systemd-journal /var/log/journal
+                chmod 2755 /var/log/journal
+                journalctl --flush
+                echo SUPPORT_IDP_JOURNAL_MOUNT=PASS
+                apt-get -qq update
+                DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends iptables iproute2 python3-venv git curl openssl ca-certificates >/var/log/support24-apt.log 2>&1 || { grep -E "^(E:|Err:)" /var/log/support24-apt.log | head -12; exit 25; }
+                install -d -m 0755 /usr/local/lib/docker/cli-plugins
+                vendor=$(mktemp -d /var/lib/support24/vendor.XXXXXX)
+                (
+                 cd "$vendor"
+                 curl --proto '=https' --tlsv1.2 --retry 2 -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-28.5.2.tgz -o docker.tgz
+                 curl --proto '=https' --tlsv1.2 --retry 2 -fsSL https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64 -o compose
+                 printf '%s  %s\n' ea90cfd12e1eeb12aa1c971741adb8bd4ed88e2a574eaac13f5029a1dbc6300d docker.tgz dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372 compose | sha256sum --strict -c -
+                 tar -xzf docker.tgz --strip-components=1 -C /usr/local/bin
+                 install -m 0755 compose /usr/local/lib/docker/cli-plugins/docker-compose
+                )
+                rm -rf -- "$vendor"
+                cat >/etc/systemd/system/docker.service <<'UNIT'
+                [Unit]
+                Description=Docker Engine for the disposable Support cold-boot verification
+                After=network-online.target
+                Wants=network-online.target
+                [Service]
+                Type=simple
+                ExecStart=/usr/local/bin/dockerd --host=unix:///run/docker.sock
+                Restart=on-failure
+                [Install]
+                WantedBy=multi-user.target
+                UNIT
+                systemctl daemon-reload
+                systemctl enable --now docker.service
+                for _ in $(seq 1 25); do docker info >/dev/null 2>&1 && break; sleep 2; done
+                test "$(docker version --format '{{.Server.Version}}')" = 28.5.2
+                echo SUPPORT_COLD_GUEST_DOCKER_ACTIVE=PASS
+                source /etc/os-release
+                test "$ID:$VERSION_ID" = ubuntu:24.04
+                head=a93e272f70afeb9d3802abc80e2ae37f44011407
+                git init -q "$base/src"
+                git -C "$base/src" fetch -q --depth 1 https://github.com/jadeldiaz01-png/support-tickets.git "$head"
+                git -C "$base/src" checkout -q --detach FETCH_HEAD
+                cd "$base/src"
+                test "$(git rev-parse HEAD)" = "$head"
+                test "$(git rev-parse 'HEAD^{tree}')" = 17c12b62ef9c90893df063244be9ef52fc69eb15
+                p="$PWD/private"
+                install -d -m 0700 "$p"
+                install -d -m 0755 "$p/tls" "$p/tls/idp" "$p/realm-import"
+                printf '%s\n' "$p" > "$base/private-dir"
+                openssl rand -hex 32 > "$p/keycloak-postgres-owner.password"
+                openssl rand -hex 32 > "$p/postgres-owner.password"
+                openssl rand -hex 24 > "$p/auth-fixture"
+                printf 'KC_DB_PASSWORD=%s\n' "$(cat "$p/auth-fixture")" > "$p/keycloak.env"
+                openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=Support24 synthetic CA' -keyout "$p/ca.key" -out "$p/tls/ca.crt" >/dev/null 2>&1
+                openssl req -new -newkey rsa:2048 -nodes -subj '/CN=support-idp' -keyout "$p/tls/idp/idp.key" -out "$p/idp.csr" >/dev/null 2>&1
+                printf 'subjectAltName=DNS:support-idp,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$p/cert.ext"
+                openssl x509 -req -days 2 -sha256 -in "$p/idp.csr" -CA "$p/tls/ca.crt" -CAkey "$p/ca.key" -CAcreateserial -extfile "$p/cert.ext" -out "$p/tls/idp/idp.crt" >/dev/null 2>&1
+                chmod 644 "$p/tls/ca.crt" "$p/tls/idp/idp.crt"
+                chown 1000 "$p/tls/idp/idp.key"
+                python3 - "$p/realm-import/support-staging-realm.json" <<'PY_REALM'
+                import json,secrets,sys
+                from pathlib import Path
+                data=json.loads(Path("ops/private-staging/support-staging-realm.json").read_text())
+                data["clients"][0]["secret"]=secrets.token_hex(24)
+                Path(sys.argv[1]).write_text(json.dumps(data))
+                PY_REALM
+                chown 1000 "$p/realm-import/support-staging-realm.json"
+                export SUPPORT_BACKEND_CHECKOUT="$PWD" SUPPORT_STAGE_PRIVATE_DIR="$p"
+                d() { docker compose --project-name support-pr24-native-lab -f ops/private-staging/compose.dependencies.yaml "$@"; }
+                mapfile -t refs < <(d config --images oidc-db support-idp | sort -u)
+                test "${#refs[@]}" = 2
+                for img in "${refs[@]}"; do [[ "$img" =~ @sha256:[a-f0-9]{64}$ ]]; docker pull --platform linux/amd64 "$img" >/dev/null; done
+                d up -d --pull never oidc-db
+                for n in $(seq 1 45); do d exec -T oidc-db pg_isready -q -U support_oidc_owner -d postgres && break; sleep 2; done
+                d exec -T oidc-db pg_isready -q -U support_oidc_owner -d postgres
+                d exec -T oidc-db psql -Xq -v ON_ERROR_STOP=1 -U support_oidc_owner -d postgres < ops/private-staging/keycloak-db-bootstrap.sql
+                printf "ALTER ROLE support_oidc_stage LOGIN PASSWORD '%s';\n" "$(cat "$p/auth-fixture")" | d exec -T oidc-db psql -Xq -v ON_ERROR_STOP=1 -U support_oidc_owner -d support_oidc_stage
+                d up -d --pull never support-idp
+                bash /root/support24/idp-probe.sh PRE
+                cat >/etc/systemd/system/support24-idp-after-boot.service <<'UNIT'
+                [Unit]
+                Description=Support24 isolated TLS and database reboot probe
+                After=docker.service
+                Requires=docker.service
+                RequiresMountsFor=/var/log/journal
+                [Service]
+                Type=oneshot
+                ExecStart=/bin/bash /root/support24/idp-probe.sh POST
+                ExecStopPost=/bin/bash /root/support24/idp-end.sh
+                StandardOutput=journal+console
+                StandardError=journal+console
+                TimeoutStartSec=360
+                [Install]
+                WantedBy=multi-user.target
+                UNIT
+                systemctl daemon-reload
+                systemctl enable support24-idp-after-boot.service
+                sync
+                systemctl reboot
+            - path: /root/support24/idp-probe.sh
+              permissions: '0700'
+              content: |
+                #!/bin/bash
+                set -Eeuo pipefail
+                umask 077
+                base=/var/lib/support24
+                p=$(cat "$base/private-dir")
+                [[ "$p" == "$base/"* && -r "$p/tls/ca.crt" ]]
+                findmnt -n --mountpoint /var/log/journal >/dev/null
+                phase="$1"
+                [[ "$phase" == PRE || "$phase" == POST ]]
+                e="/var/log/journal/support-idp-$phase.record"
+                mark() { printf 'SUPPORT_IDP_%s_%s\n' "$phase" "$1" | tee -a "$e"; sync -f "$e"; }
+                tls() {
+                 local out rc=0
+                 out=$(curl --noproxy '*' --proto '=https' --silent --cacert "$p/tls/ca.crt" --max-time 3 "$@" 'https://localhost:18443/realms/support-staging/.well-known/openid-configuration') || rc=$?
+                 if ((rc)); then printf 'CURL_%s' "$rc"; return; fi
+                 if python3 -c 'import sys,json; assert json.load(sys.stdin)["issuer"]=="https://localhost:18443/realms/support-staging"' >/dev/null 2>&1 <<< "$out"; then printf ISSUER_OK; else printf ISSUER_INVALID; fi
+                }
+                id() { timeout 3 docker ps -aq --filter "label=com.docker.compose.project=support-pr24-native-lab" --filter "label=com.docker.compose.service=$1" 2>/dev/null; }
+                state() {
+                 local s x
+                 x=$(id "$1") || x=''
+                 if [[ ! "$x" =~ ^[a-f0-9]{12,64}$ ]]; then printf UNAVAILABLE; return; fi
+                 s=$(timeout 3 docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}:{{.State.OOMKilled}}:{{.RestartCount}}' "$x" 2>/dev/null) || s=''
+                 if [[ "$s" =~ ^[a-z0-9:]+$ ]]; then printf '%s' "$s"; else printf UNAVAILABLE; fi
+                }
+                db_auth() {
+                 local db out pass
+                 db=$(id oidc-db) || db=''
+                 [[ "$db" =~ ^[a-f0-9]{12,64}$ ]] || return 1
+                 IFS= read -r pass < "$p/auth-fixture"
+                 out=$(printf '%s\n' "$pass" | timeout 4 docker exec -i "$db" sh -c 'IFS= read -r PGPASSWORD; export PGPASSWORD PGCONNECT_TIMEOUT=2; exec psql -XAtq -w -h 127.0.0.1 -U support_oidc_stage -d support_oidc_stage -c "SELECT current_user"' 2>/dev/null) || return 1
+                 [[ "$out" == support_oidc_stage ]]
+                }
+                boot=$(cat /proc/sys/kernel/random/boot_id)
+                if [[ "$phase" == PRE ]]; then printf '%s\n' "$boot" > "$base/boot-before"; else [[ "$boot" != "$(cat "$base/boot-before")" ]]; fi
+                mark "BOOT_ID=$boot"
+                mark "SHA=$(git -C "${p%/private}" rev-parse HEAD)"
+                for ((n=0; n<25; n++)); do
+                 a=$(tls); b=$(tls --ipv4 --resolve localhost:18443:127.0.0.1)
+                 if db_auth; then pg=OK; else pg=FAIL; fi
+                 mark "SAMPLE=$n:$SECONDS:$pg:$a:$b:$(state oidc-db):$(state support-idp)"
+                 if [[ "$pg:$a:$b" == OK:ISSUER_OK:ISSUER_OK ]]; then mark "READY_SECONDS=$SECONDS"; exit 0; fi
+                 sleep 4
+                done
+                kid=$(id support-idp) || kid=''
+                if [[ "$kid" =~ ^[a-f0-9]{12,64}$ ]]; then
+                 timeout 4 docker logs --tail 200 "$kid" 2>&1 | grep -Eo 'SIGILL|SIGSEGV|OutOfMemoryError|Permission denied|Connection refused|Failed to obtain JDBC|Failed to start server' | sed -E 's/[[:space:]]+/_/g' | sort -u | while read -r x; do mark "LOG_CLASS=$x"; done || :
+                fi
+                mark 'RESULT=TIMEOUT'; exit 1
+            - path: /root/support24/idp-end.sh
+              permissions: '0700'
+              content: |
+                #!/bin/bash
+                set -euo pipefail
+                [[ "${SERVICE_RESULT:-}" =~ ^[a-z-]+$ ]]
+                printf 'SUPPORT_IDP_SERVICE_RESULT=%s\n' "$SERVICE_RESULT" | tee -a /var/log/journal/support-idp-POST.record
+                journalctl --sync
+                sync
+                systemctl --no-block poweroff
+          runcmd:
+            - [bash, /root/support24/idp-setup.sh]
+          CLOUD_SEED
+          printf 'instance-id: support24-keycloak-20261210\nlocal-hostname: support24-kvm-lab\n' > metadata
+          cloud-localds seed.iso user-data metadata
+          rc=0
+          sudo timeout --kill-after 10s 900 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 3 -m 8192 \
+           -display none -monitor none -serial "file:$t/serial.log" -nic user,model=virtio-net-pci \
+           -drive "if=virtio,format=qcow2,file=$t/guest.qcow2" -drive "if=virtio,format=raw,file=$t/evidence.raw" \
+           -drive "media=cdrom,readonly=on,file=$t/seed.iso" > "$t/qemu.log" 2>&1 || rc=$?
+          echo "SUPPORT_IDP_HOST_QEMU_EXIT=$rc"
+          for phase in PRE POST; do
+            debugfs -R "cat /support-idp-$phase.record" "$t/evidence.raw" 2>/dev/null | grep -E '^SUPPORT_IDP_[A-Z_]+=[a-zA-Z0-9_:.-]+$' > "$t/$phase.filtered" || :
+            cat "$t/$phase.filtered"
+          done
+          grep -aEo 'SUPPORT_IDP_(JOURNAL_MOUNT=PASS|SETUP_ERROR_LINE=[0-9]+)' "$t/serial.log" | sort -u || :
+          test "$rc" -eq 0
+          sha=a93e272f70afeb9d3802abc80e2ae37f44011407
+          grep -qx "SUPPORT_IDP_PRE_SHA=$sha" "$t/PRE.filtered"
+          grep -qx "SUPPORT_IDP_POST_SHA=$sha" "$t/POST.filtered"
+          test "$(grep '^SUPPORT_IDP_PRE_BOOT_ID=' "$t/PRE.filtered" | cut -d= -f2)" != "$(grep '^SUPPORT_IDP_POST_BOOT_ID=' "$t/POST.filtered" | cut -d= -f2)"
+          grep -q '^SUPPORT_IDP_PRE_READY_SECONDS=' "$t/PRE.filtered"
+          grep -q '^SUPPORT_IDP_POST_READY_SECONDS=' "$t/POST.filtered"
+          grep -qx 'SUPPORT_IDP_SERVICE_RESULT=success' "$t/POST.filtered"
+          echo SUPPORT_IDP_DEPENDENCY_COLD_BOOT=PASS
