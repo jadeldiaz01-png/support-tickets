@@ -23,7 +23,7 @@ jobs:
           sudo test -r /dev/kvm && sudo test -w /dev/kvm
           echo SUPPORT_COLD_KVM_DEVICE_PRESENT=PASS
           sudo apt-get -qq update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils >/dev/null
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils e2fsprogs >/dev/null
           t=$(mktemp -d "${RUNNER_TEMP:?}/support24-cold.XXXXXX")
           cd "$t"
           base=https://cloud-images.ubuntu.com/noble/current
@@ -32,6 +32,8 @@ jobs:
           grep -E '[ *]noble-server-cloudimg-amd64\.img$' SHA256SUMS | sha256sum --strict -c -
           qemu-img create -q -f qcow2 -F qcow2 -b "$t/noble-server-cloudimg-amd64.img" guest.qcow2
           qemu-img resize -q guest.qcow2 24G
+          truncate -s 256M evidence.raw
+          mkfs.ext4 -q -F -L SUPPORT24LOG evidence.raw
           cat >user-data <<'CFGCLOUD'
           #cloud-config
           ssh_pwauth: false
@@ -331,6 +333,15 @@ jobs:
                     'expose_tokens=["access"]\n\n[auth.client_kwargs]\ncode_challenge_method="S256"\n'
                 )
                 PY
+                # The journal disk is disposable, created by the isolated runner and extracted offline.
+                install -d -m 2755 -g systemd-journal /var/log/journal
+                printf '%s\n' 'LABEL=SUPPORT24LOG /var/log/journal ext4 defaults,nosuid,nodev,noexec,x-systemd.device-timeout=15s 0 2' >> /etc/fstab
+                mount /var/log/journal
+                chgrp systemd-journal /var/log/journal
+                chmod 2755 /var/log/journal
+                journalctl --flush
+                test "$(findmnt -n -o FSTYPE --mountpoint /var/log/journal)" = ext4
+                echo SUPPORT_COLD_JOURNAL_DISK_MOUNTED=PASS
                 install -d -m 0755 /opt/jadel-support-staging-frontend/app
                 git archive "$head" | tar -xf - -C /opt/jadel-support-staging-frontend/app
                 chmod -R a+rX /opt/jadel-support-staging-frontend
@@ -407,10 +418,9 @@ jobs:
                     status FINAL_IDP "$discovery"
                     status FINAL_PANEL "$panel"
                   fi
-                  checkpoint VERIFY_SHUTDOWN_REQUESTED "$code"
-                  timeout 4 sync || :
-                  sleep 2
-                  systemctl --no-block poweroff
+                  timeout 5 journalctl --sync || :
+                  timeout 5 sync || :
+                  checkpoint VERIFY_FINISHED "$code"
                   exit "$code"
                 }
                 trap 'finish "$?"' EXIT
@@ -544,9 +554,9 @@ jobs:
           touch "$t/serial.log" "$t/qemu.log"
           finish() { if [[ -n "$qpid" ]]; then sudo kill "$qpid" 2>/dev/null || true; fi; if [[ -n "$mpid" ]]; then sudo kill "$mpid" 2>/dev/null || true; fi; rm -rf -- "$t"; }
           trap finish EXIT
-          sudo timeout --kill-after 10s 1080 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 3 -m 8192 \
+          sudo timeout --kill-after 10s 1080 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 3 -m 8192 -pidfile "$t/vm.pid" \
            -display none -monitor none -qmp "unix:$t/qmp.sock,server=on,wait=off" -serial "file:$t/serial.log" -nic user,model=virtio-net-pci \
-           -drive "if=virtio,format=qcow2,file=$t/guest.qcow2" -drive "media=cdrom,readonly=on,file=$t/seed.iso" > "$t/qemu.log" 2>&1 &
+           -drive "if=virtio,format=qcow2,file=$t/guest.qcow2" -drive "if=virtio,format=raw,file=$t/evidence.raw" -drive "media=cdrom,readonly=on,file=$t/seed.iso" > "$t/qemu.log" 2>&1 &
           qpid=$!
           cat > "$t/qmp.py" <<'PY_QMP'
           """Read QEMU lifecycle events and emit only allowlisted metadata."""
@@ -591,9 +601,19 @@ jobs:
             grep -Eo 'SUPPORT_(COLD|FULL|LAB|CANDIDATE)_[A-Z0-9_]+(=[a-zA-Z0-9_.:-]+)?' "$t/serial.log" || true
           }
           seen=0
+          host_stopped=0
           while kill -0 "$qpid" 2>/dev/null; do
            capture | tail -n "+$((seen+1))"
            seen=$(capture | wc -l)
+           if [[ $host_stopped == 0 ]] && grep -aEq 'SUPPORT_COLD_VERIFY_FINISHED=[0-9]+' "$t/serial.log"; then
+             # The guest verifier already flushed the two disks. Stop only this job's disposable VM.
+             vm_pid=$(cat "$t/vm.pid" 2>/dev/null || true)
+             if [[ "$vm_pid" =~ ^[0-9]+$ ]] && [[ "$(ps -p "$vm_pid" -o comm=)" == qemu-system-* ]]; then
+               echo SUPPORT_COLD_HOST_TEARDOWN_AFTER_VERIFIER=PASS
+               host_stopped=1
+               sudo kill -TERM "$vm_pid" || true
+             fi
+           fi
            sleep 10
           done
           code=0
@@ -602,10 +622,71 @@ jobs:
           wait "$mpid" || true
           mpid=''
           cat "$t/qmp-events.log"
+          cat > "$t/journal-summary.py" <<'PY_JOURNAL'
+          """Print only fixed labels and counts; never print guest journal messages."""
+          from collections import Counter
+          import json
+          import re
+          import sys
+          
+          rules = {
+              "GRACEFUL_SHUTDOWN": r"reached target .*system power off|systemd-shutdown|powering (off|down)|power-off",
+              "SHUTDOWN_REQUEST": r"power key pressed|shutdown scheduled|poweroff requested|system is powering down|initiating power-off",
+              "POWER_BUTTON": r"power key pressed|power button (pressed|event)",
+              "LOGIND_SHUTDOWN": r"system is powering down|power key pressed|shutdown scheduled",
+              "VERIFIER_STOPPED": r"support24-verify-reboot.service:.*(?:failed|killed|stop|deactivat|timed out)|stopping verify disposable support tickets",
+              "VERIFIER_TIMEOUT": r"support24-verify-reboot.service:.*(?:timed out|timeout)",
+              "KEYCLOAK_FAULT": r"(?:keycloak|quarkus).*(?:failed|fatal|exception)|sigill|sigsegv",
+              "KERNEL_OOM": r"out of memory: killed process|oom-kill|memory cgroup out of memory",
+              "KERNEL_PANIC": r"kernel panic|not syncing:",
+              "HOST_TEST_FINISHED": r"support_cold_verify_finished=",
+          }
+          units = {"systemd-logind.service", "systemd-journald.service", "docker.service", "cloud-final.service",
+                   "support24-verify-reboot.service", "jadel-support-staging-panel.service"}
+          counts = Counter()
+          rows = 0
+          for line in sys.stdin:
+              try:
+                  event = json.loads(line)
+              except (json.JSONDecodeError, TypeError):
+                  continue
+              if not isinstance(event, dict):
+                  continue
+              rows += 1
+              msg = event.get("MESSAGE")
+              unit = event.get("_SYSTEMD_UNIT")
+              if not isinstance(msg, str):
+                  continue
+              if isinstance(unit, str) and unit in units:
+                  counts["UNIT_"+re.sub(r"[^A-Z0-9]+","_",unit.upper())] += 1
+              for label, pattern in rules.items():
+                  if (label != "LOGIND_SHUTDOWN" or unit == "systemd-logind.service") and re.search(pattern,msg,re.I):
+                      counts[label] += 1
+          print(f"SUPPORT_COLD_JOURNAL_ROWS={rows}")
+          for name, count in sorted(counts.items()):
+              print(f"SUPPORT_COLD_JOURNAL_{name}={count}")
+          if not rows:
+              raise SystemExit(3)
+          PY_JOURNAL
+          mkdir -m 0700 "$t/extracted"
+          debugfs -R "rdump / $t/extracted" "$t/evidence.raw" >/dev/null 2>&1 || true
+          boot=$(capture | sed -n 's/^SUPPORT_COLD_BOOT_ID_FINAL=//p' | tail -1 | tr -d '-')
+          if [[ "$boot" =~ ^[a-f0-9]{32}$ ]]; then
+            mapfile -t journalfiles < <(find "$t/extracted" -maxdepth 2 -type f -name 'system*.journal*' ! -type l)
+            jargs=()
+            for f in "${journalfiles[@]}"; do jargs+=(--file="$f"); done
+            if ((${#jargs[@]})); then
+              journalctl "${jargs[@]}" --boot="$boot" --no-pager --output=json 2>/dev/null | python3 "$t/journal-summary.py" || echo SUPPORT_COLD_JOURNAL_EXTRACTION=INCOMPLETE
+            else
+              echo SUPPORT_COLD_JOURNAL_EXTRACTION=NO_FILES
+            fi
+          else
+            echo SUPPORT_COLD_JOURNAL_EXTRACTION=NO_VERIFIED_BOOT
+          fi
           capture | sort -u
           echo "SUPPORT_COLD_QEMU_EXIT=$code"
           echo "SUPPORT_COLD_SERIAL_BYTES=$(wc -c < "$t/serial.log")"
-          if [[ $code -ne 0 ]] || ! grep -q 'SUPPORT_COLD_BOOT_AND_BROWSER=PASS' "$t/serial.log"; then
+          if [[ $host_stopped -ne 1 ]] || ! grep -aq 'SUPPORT_COLD_BOOT_AND_BROWSER=PASS' "$t/serial.log" || ! grep -aq 'SUPPORT_COLD_VERIFY_FINISHED=0' "$t/serial.log"; then
            echo SUPPORT_COLD_REQUIRED_FINAL_MARKER_MISSING_OR_QEMU_FAILED=FAIL
            exit 1
           fi
