@@ -1,0 +1,663 @@
+name: Support PR24 integrated cold panel recovery with independent evidence
+on:
+  push:
+    branches: [lab/support-pr24-panel-recovery-20261210]
+    paths: ['.github/workflows/support-pr24-panel-recovery.yml']
+permissions:
+  contents: read
+jobs:
+  panel-cold:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - name: Verify exact panel rejects while sealed and retries automatically after lab unseal
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ -c /dev/kvm ]] || { echo SUPPORT_COLD_KVM_UNAVAILABLE; exit 20; }
+          sudo test -r /dev/kvm && sudo test -w /dev/kvm
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends cloud-image-utils qemu-utils qemu-system-x86 e2fsprogs >/dev/null
+          t=$(mktemp -d "${RUNNER_TEMP:?}/support24-idp.XXXXXX")
+          trap 'rm -rf -- "$t"' EXIT
+          cd "$t"
+          base=https://cloud-images.ubuntu.com/noble/current
+          curl --proto '=https' --tlsv1.2 --retry 2 -fsSLO "$base/noble-server-cloudimg-amd64.img"
+          curl --proto '=https' --tlsv1.2 --retry 2 -fsSLO "$base/SHA256SUMS"
+          grep -E '[ *]noble-server-cloudimg-amd64\.img$' SHA256SUMS | sha256sum --strict -c -
+          qemu-img create -q -f qcow2 -F qcow2 -b "$t/noble-server-cloudimg-amd64.img" guest.qcow2
+          qemu-img resize -q guest.qcow2 24G
+          truncate -s 256M evidence.raw
+          mkfs.ext4 -q -F -L SUPPORT24LOG evidence.raw
+          cat > user-data <<'CLOUD_SEED_INTEGRATED'
+          #cloud-config
+          ssh_pwauth: false
+          disable_root: true
+          package_update: false
+          package_upgrade: false
+          write_files:
+            - path: /root/support24/setup.sh
+              permissions: '0700'
+              content: |
+                #!/bin/bash
+                set -Eeuo pipefail
+                exec > >(tee -a /var/log/support24-cold-setup.log /dev/ttyS0) 2>&1
+                trap 'echo SUPPORT_COLD_SETUP_FAILED_LINE=$LINENO; (sleep 4; systemctl --no-block poweroff) >/dev/null 2>&1 &' ERR
+                set -Eeuo pipefail
+                umask 077
+                test "$(uname -m)" = x86_64
+                export RUNNER_TEMP=/var/lib/support24
+                export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/browsers"
+                install -d -m 0700 "$RUNNER_TEMP"
+                echo SUPPORT_COLD_GUEST_SETUP_STARTED=PASS
+                apt-get -qq update
+                DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends iptables iproute2 python3-venv git curl openssl ca-certificates >/var/log/support24-apt.log 2>&1 || { grep -E "^(E:|Err:)" /var/log/support24-apt.log | head -12; exit 25; }
+                install -d -m 0755 /usr/local/lib/docker/cli-plugins
+                vendor=$(mktemp -d /var/lib/support24/vendor.XXXXXX)
+                (
+                 cd "$vendor"
+                 curl --proto '=https' --tlsv1.2 --retry 2 -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-28.5.2.tgz -o docker.tgz
+                 curl --proto '=https' --tlsv1.2 --retry 2 -fsSL https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64 -o compose
+                 printf '%s  %s\n' ea90cfd12e1eeb12aa1c971741adb8bd4ed88e2a574eaac13f5029a1dbc6300d docker.tgz dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372 compose | sha256sum --strict -c -
+                 tar -xzf docker.tgz --strip-components=1 -C /usr/local/bin
+                 install -m 0755 compose /usr/local/lib/docker/cli-plugins/docker-compose
+                )
+                rm -rf -- "$vendor"
+                cat >/etc/systemd/system/docker.service <<'UNIT'
+                [Unit]
+                Description=Docker Engine for the disposable Support cold-boot verification
+                After=network-online.target
+                Wants=network-online.target
+                [Service]
+                Type=simple
+                ExecStart=/usr/local/bin/dockerd --host=unix:///run/docker.sock
+                Restart=on-failure
+                [Install]
+                WantedBy=multi-user.target
+                UNIT
+                systemctl daemon-reload
+                systemctl enable --now docker.service
+                for _ in $(seq 1 25); do docker info >/dev/null 2>&1 && break; sleep 2; done
+                test "$(docker version --format '{{.Server.Version}}')" = 28.5.2
+                echo SUPPORT_COLD_GUEST_DOCKER_ACTIVE=PASS
+                source /etc/os-release
+                test "$ID:$VERSION_ID" = ubuntu:24.04
+                docker version --format 'DOCKER={{.Server.Version}}'
+                docker compose version
+                tmp=$(mktemp -d "${RUNNER_TEMP:?}/support-native.XXXXXX")
+                head=a93e272f70afeb9d3802abc80e2ae37f44011407
+                git init -q "$tmp/src"
+                git -C "$tmp/src" remote add origin https://github.com/jadeldiaz01-png/support-tickets.git
+                git -C "$tmp/src" fetch -q --depth 1 origin "$head"
+                git -C "$tmp/src" checkout -q --detach FETCH_HEAD
+                cd "$tmp/src"
+                test "$(git rev-parse HEAD)" = "$head"
+                test "$(git rev-parse 'HEAD^{tree}')" = 17c12b62ef9c90893df063244be9ef52fc69eb15
+                echo "SUPPORT_CANDIDATE_SHA=$head"
+                install -d -m 0700 "$PWD/private"
+                openssl rand -hex 32 > "$PWD/private/postgres-owner.password"
+                openssl rand -hex 32 > "$PWD/private/keycloak-postgres-owner.password"
+                touch "$PWD/private/keycloak.env"
+                export SUPPORT_BACKEND_CHECKOUT="$PWD" SUPPORT_STAGE_PRIVATE_DIR="$PWD/private"
+                d() { docker compose --project-name support-pr24-native-lab -f ops/private-staging/compose.dependencies.yaml "$@"; }
+                cleanup() { d down --volumes --remove-orphans > /dev/null 2>&1 || true; }
+                p="$SUPPORT_STAGE_PRIVATE_DIR"
+                install -d -m 0755 "$p/tls" "$p/tls/idp" "$p/tls/bao" "$p/bao-config" "$p/realm-import"
+                cp ops/private-staging/openbao-server.hcl "$p/bao-config/server.hcl"
+                chmod 0644 "$p/bao-config/server.hcl"
+                openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=Support24 synthetic CA' -keyout "$p/ca.key" -out "$p/tls/ca.crt" >/dev/null 2>&1
+                chmod 0644 "$p/tls/ca.crt"
+                for pair in 'idp support-idp' 'bao support-secrets'; do
+                  read -r name dns <<< "$pair"
+                  openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$dns" -keyout "$p/tls/$name/$name.key" -out "$p/$name.csr" >/dev/null 2>&1
+                  printf 'subjectAltName=DNS:%s,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' "$dns" > "$p/cert.ext"
+                  openssl x509 -req -days 2 -sha256 -in "$p/$name.csr" -CA "$p/tls/ca.crt" -CAkey "$p/ca.key" -CAcreateserial -extfile "$p/cert.ext" -out "$p/tls/$name/$name.crt" >/dev/null 2>&1
+                  chmod 0644 "$p/tls/$name/$name.crt"
+                done
+                mapfile -t image_refs < <(d config --images | sort -u)
+                test "${#image_refs[@]}" = 4
+                for img in "${image_refs[@]}"; do
+                  [[ "$img" =~ @sha256:[a-f0-9]{64}$ ]]
+                  docker pull --platform linux/amd64 "$img" > "$p/docker-pull.log" 2>&1 || { grep -iE 'error|denied|not found|manifest|toomanyrequests' "$p/docker-pull.log" | tail -8; exit 27; }
+                  docker image inspect "$img" --format '{{.Id}}' >/dev/null || { echo SUPPORT_COLD_PINNED_IMAGE_INSPECT_FAILED; exit 28; }
+                done
+                echo SUPPORT_COLD_PINNED_DEPENDENCIES=PASS
+                bao_image=$(d config --images | grep /openbao/)
+                # Resolve image's default numeric or named identity without changing the image.
+                bao_uid=$(docker run --rm --network none --entrypoint /bin/sh "$bao_image" -c 'id -u')
+                sudo chown "$bao_uid" "$p/tls/bao/bao.key"
+                sudo chown 1000 "$p/tls/idp/idp.key"
+                idp_pass=$(openssl rand -hex 24)
+                printf 'KC_DB_PASSWORD=%s\n' "$idp_pass" > "$p/keycloak.env"
+                CLIENT_SECRET=$(openssl rand -hex 24) python3 - "$p" <<'PY'
+                import datetime,json,os,secrets,sys,uuid
+                from pathlib import Path
+                root=Path(sys.argv[1])
+                data=json.loads(Path("ops/private-staging/support-staging-realm.json").read_text())
+                data["clients"][0]["secret"]=os.environ["CLIENT_SECRET"]
+                password=secrets.token_hex(24)
+                (root/"fixture-password.txt").write_text(password)
+                ta,tb=[uuid.uuid4() for _ in range(2)]
+                accounts=[("lab-a",ta,"SUPERVISOR"),("lab-b",tb,"SUPERVISOR"),("lab-agent",ta,"SUPPORT_AGENT")]
+                users=[]
+                sql=["BEGIN;"]
+                for tenant,slug,count in [(ta,"synthetic-a",2),(tb,"synthetic-b",3)]:
+                    sql.append(f"INSERT INTO tenants(id,slug) VALUES ('{tenant}','{slug}');")
+                    for i in range(count):
+                        tid=uuid.uuid4()
+                        sql.append(f"INSERT INTO tickets(id,tenant_id,idempotency_key,subject,status,priority,created_at) VALUES ('{tid}','{tenant}','{tid}','synthetic ticket','OPEN','LOW',date_trunc('day',now() at time zone 'UTC') at time zone 'UTC' - interval '1 day');")
+                for name,tenant,role in accounts:
+                    uid=uuid.uuid4()
+                    users.append(dict(id=str(uid),username=name,enabled=True,firstName="Synthetic",lastName="Lab",email=name+"@example.invalid",emailVerified=True,
+                        credentials=[dict(type="password",value=password,temporary=False)],attributes={"tenant_id":[str(tenant)],"support_role":[role]}))
+                    sql.append(f"INSERT INTO users(id,tenant_id,external_subject,role) VALUES ('{uid}','{tenant}','{uid}','{role}');")
+                data["users"]=users
+                (root/"seed.sql").write_text("\n".join(sql+["COMMIT;"])+"\n")
+                out=root/"realm-import/support-staging-realm.json"
+                out.write_text(json.dumps(data))
+                out.chmod(0o640)
+                PY
+                chmod 0644 policy/support.rego ops/private-staging/opa-config.yaml
+                sudo chown 1000 "$p/realm-import/support-staging-realm.json"
+                d up -d --pull never support-db oidc-db opa support-secrets
+                for _ in $(seq 1 65); do
+                  if d exec -T support-db pg_isready -U support_stage_owner -d postgres >/dev/null && d exec -T oidc-db pg_isready -U support_oidc_owner -d postgres >/dev/null; then break; fi
+                  sleep 2
+                done
+                d exec -T support-db pg_isready -U support_stage_owner -d postgres
+                d exec -T oidc-db pg_isready -U support_oidc_owner -d postgres
+                d exec -T oidc-db psql -Xq -v ON_ERROR_STOP=1 -U support_oidc_owner -d postgres < ops/private-staging/keycloak-db-bootstrap.sql
+                printf "ALTER ROLE support_oidc_stage LOGIN PASSWORD '%s';\n" "$idp_pass" | d exec -T oidc-db psql -Xq -v ON_ERROR_STOP=1 -U support_oidc_owner -d support_oidc_stage
+                d up -d --pull never support-idp
+                cert="$p/tls/ca.crt"
+                printf "%s\n" "SUPPORT_LAB_DB_BOTH_READY=PASS"
+                wait_http() {
+                  local expected="$1" url="$2" code
+                  for _ in $(seq 1 90); do
+                    code=$(curl --noproxy '*' --cacert "$cert" -sS -o /dev/null -w '%{http_code}' --max-time 2 "$url" 2>/dev/null || true)
+                    [[ "$code" == "$expected" ]] && return 0
+                    sleep 2
+                  done
+                  return 1
+                }
+                bao=https://localhost:18200
+                wait_http 501 "$bao/v1/sys/health"
+                curl --noproxy '*' --cacert "$cert" --max-time 20 -fsS --header 'Content-Type: application/json' --data '{"secret_shares":1,"secret_threshold":1}' "$bao/v1/sys/init" > "$p/bao-bootstrap.json"
+                wait_http 503 "$bao/v1/sys/health"
+                printf '%s\n' 'LAB_OPENBAO_SEALED_HTTP=503'
+                if timeout 65 bash ops/private-staging/recovery/verify-local-dependencies.sh "$cert" > /tmp/start-gate.out 2>&1; then exit 41; fi
+                grep -qx SUPPORT_STAGING_DEPENDENCIES_UNAVAILABLE /tmp/start-gate.out
+                echo 'LAB_REPOSITORY_PRESTART_REFUSED=PASS'
+                python3 - "$p/bao-bootstrap.json" <<'PY' | curl --noproxy '*' --cacert "$cert" --max-time 8 -fsS --header 'Content-Type: application/json' --data-binary @- "$bao/v1/sys/unseal" >/dev/null
+                import json,sys
+                a=json.load(open(sys.argv[1]))
+                print(json.dumps({"key":a["keys_base64"][0]}))
+                PY
+                wait_http 200 "$bao/v1/sys/health"
+                echo 'LAB_OPENBAO_UNSEALED_HTTP=200'
+                discovery=https://localhost:18443/realms/support-staging/.well-known/openid-configuration
+                if ! wait_http 200 "$discovery"; then
+                  echo 'SUPPORT_LAB_KEYCLOAK_DISCOVERY=FAIL'
+                  d logs --no-color --tail 150 support-idp 2>&1 | grep -Eo 'SIGILL|SIGSEGV|OutOfMemoryError|Permission denied|Connection refused' | sort -u || true
+                  exit 28
+                fi
+                curl --noproxy '*' --cacert "$cert" --max-time 8 -fsS "$discovery" | python3 -c 'import json,sys; assert json.load(sys.stdin)["issuer"]=="https://localhost:18443/realms/support-staging"'
+                echo 'SUPPORT_LAB_KEYCLOAK_DISCOVERY=PASS'
+                opa_ip=$(docker inspect "$(d ps -q opa)" --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+                curl --noproxy '*' --max-time 8 -fsS --header 'Content-Type: application/json' --data '{"input":{}}' "http://$opa_ip:8181/v1/data/support/authz/allow" | python3 -c 'import json,sys; assert json.load(sys.stdin)=={"result":False}'
+                echo 'SUPPORT_LAB_OPA_DEFAULT_DENY=PASS'
+                echo 'SUPPORT_LAB_NATIVE_DEPENDENCIES=PASS' 
+                
+                cat > "$tmp/browser-test.py" <<'BROWSER'
+                from pathlib import Path
+                from urllib.parse import urlsplit
+                import re
+                import sys
+                from playwright.sync_api import sync_playwright, expect
+                p = Path(sys.argv[1])
+                password = (p / 'fixture-password.txt').read_text()
+                pins = ','.join((p / 'spki.txt').read_text().split())
+                origins = {('https', 'localhost', 18502), ('https', 'localhost', 18443), ('wss', 'localhost', 18502)}
+                panel = 'https://localhost:18502'
+                phase = 'launch'
+                try:
+                    with sync_playwright() as pw:
+                        browser = pw.chromium.launch(headless=True, args=[
+                            '--no-proxy-server', '--disable-background-networking',
+                            '--ignore-certificate-errors-spki-list=' + pins])
+                        for account, expected in [('lab-a', 2), ('lab-b', 3), ('lab-agent', None)]:
+                            phase = account + ':anonymous'
+                            context = browser.new_context(service_workers='block')
+                            def local_only(route):
+                                u = urlsplit(route.request.url)
+                                if (u.scheme, u.hostname, u.port) in origins:
+                                    route.continue_()
+                                else:
+                                    route.abort()
+                            context.route('**/*', local_only)
+                            page = context.new_page()
+                            page.goto(panel, wait_until='domcontentloaded', timeout=25000)
+                            entry = page.get_by_role('button', name='Sign in to staging', exact=True)
+                            expect(entry).to_be_visible(timeout=20000)
+                            expect(page.get_by_text('Tickets created', exact=True)).to_have_count(0)
+                            phase = account + ':login'
+                            entry.click()
+                            expect(page).to_have_url(re.compile(r'^https://localhost:18443/realms/support-staging/'), timeout=25000)
+                            page.locator('#username').fill(account)
+                            page.locator('#password').fill(password)
+                            page.locator('#kc-login').click()
+                            expect(page).to_have_url(re.compile(r'^https://localhost:18502(?:/|$)'), timeout=30000)
+                            phase = account + ':aggregate'
+                            page.get_by_role('button', name='Load aggregate counts', exact=True).click(timeout=20000)
+                            if expected is None:
+                                expect(page.get_by_text('Staging data is unavailable. No demo data is substituted.', exact=True)).to_be_visible(timeout=20000)
+                                expect(page.get_by_text('Tickets created', exact=True)).to_have_count(0)
+                            else:
+                                expect(page.get_by_test_id('stMetricValue')).to_have_text(str(expected), timeout=20000)
+                            phase = account + ':logout'
+                            page.get_by_role('button', name='Sign out', exact=True).click(timeout=15000)
+                            expect(entry).to_be_visible(timeout=25000)
+                            page.reload(wait_until='domcontentloaded', timeout=20000)
+                            expect(entry).to_be_visible(timeout=20000)
+                            expect(page.get_by_text('Tickets created', exact=True)).to_have_count(0)
+                            context.close()
+                            print('SUPPORT_FULL_BROWSER_' + account.upper().replace('-', '_') + '=PASS', flush=True)
+                        browser.close()
+                except Exception as exc:
+                    print(f'SUPPORT_FULL_BROWSER_FAILED={phase}:{type(exc).__name__}', file=sys.stderr, flush=True)
+                    raise SystemExit(51) from None
+                BROWSER
+                export SUPPORT_STAGING_ENV_FILE="$p/support-api.env"
+                export SUPPORT_DB_FIXTURE_DIR="$p"
+                s() { docker compose --project-name support-pr24-full-api -f ops/staging/compose.yaml -f ops/private-staging/compose.api-overlay.yaml "$@"; }
+                panel_pid=''
+                cleanup_all() {
+                  if [[ -n "$panel_pid" ]]; then kill "$panel_pid" 2>/dev/null || true; fi
+                  s down --volumes --remove-orphans > /dev/null 2>&1 || true
+                  cleanup
+                }
+                
+                owner_pw=$(openssl rand -hex 24)
+                runtime_pw=$(openssl rand -hex 24)
+                d exec -T support-db psql -Xq -v ON_ERROR_STOP=1 -U support_stage_owner -d postgres < ops/private-staging/support-db-bootstrap.sql
+                printf "ALTER ROLE support_stage_migrator LOGIN PASSWORD '%s';\nALTER ROLE support_stage_runtime LOGIN PASSWORD '%s';\n" "$owner_pw" "$runtime_pw" | d exec -T support-db psql -Xq -v ON_ERROR_STOP=1 -U support_stage_owner -d support_stage
+                printf 'DATABASE_URL_OWNER=postgresql+psycopg://support_stage_migrator:%s@support-db:5432/support_stage\n' "$owner_pw" > "$p/migration.env"
+                printf 'postgresql+psycopg://support_stage_runtime:%s@support-db:5432/support_stage\n' "$runtime_pw" | python3 ops/private-staging/render-runtime-env.py "$SUPPORT_STAGING_ENV_FILE"
+                s config --quiet
+                s build support-api > "$p/api-build.log" 2>&1 || { echo SUPPORT_FULL_BUILD_FAILED; grep -E 'ERROR:|^failed to solve:' "$p/api-build.log" | tail -5; exit 29; }
+                echo "SUPPORT_FULL_API_LAB_IMAGE_ID=$(docker image inspect jadel-support-api-staging:local --format '{{.Id}}')"
+                find migrations -type d -exec chmod 0755 {} +
+                find migrations -type f -exec chmod 0644 {} +
+                chmod 0644 alembic.ini
+                docker run --rm --network jadel-support-stage-backplane --env-file "$p/migration.env" --mount "type=bind,source=$PWD/migrations,target=/app/migrations,readonly" --mount "type=bind,source=$PWD/alembic.ini,target=/app/alembic.ini,readonly" jadel-support-api-staging:local python -m alembic upgrade head
+                # Run the exact staging grants as its migration owner without putting the password in command arguments.
+                { printf '%s\n' "$owner_pw"; cat ops/private-staging/support-api-grants.sql; } |
+                  d exec -T support-db bash -c 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -h 127.0.0.1 -Xq -v ON_ERROR_STOP=1 -U support_stage_migrator -d support_stage -f /dev/stdin'
+                d exec -T support-db psql -XAtq -v ON_ERROR_STOP=1 -U support_stage_owner -d support_stage -c 'select version_num from alembic_version' | grep -qx '0006_tenant_fks'
+                d exec -T support-db psql -Xq -v ON_ERROR_STOP=1 -U support_stage_owner -d support_stage < "$p/seed.sql"
+                echo SUPPORT_FULL_MIGRATION_AND_FIXTURE=PASS
+                s up -d --no-build support-api
+                wait_http 200 http://127.0.0.1:18080/health/ready
+                curl --noproxy '*' --max-time 6 -fsS http://127.0.0.1:18080/health/ready | python3 -c 'import json,sys; assert json.load(sys.stdin)=={"status":"database-ready","production_authorized":"false"}'
+                code=$(curl --noproxy '*' --max-time 6 -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18080/v1/dashboards/tickets/summary?start=2026-12-01&end=2026-12-09')
+                test "$code" = 401
+                echo SUPPORT_FULL_API_READY_ANONYMOUS_DENIED=PASS
+                bash ops/private-staging/recovery/verify-local-dependencies.sh "$cert" | grep -qx SUPPORT_STAGING_DEPENDENCIES_READY
+                echo SUPPORT_FULL_PANEL_PRESTART=PASS
+                venv=/opt/jadel-support-staging-frontend/venv
+                install -d -m 0755 /opt/jadel-support-staging-frontend
+                (umask 022; python3 -m venv "$venv"; "$venv/bin/pip" install --no-input --quiet --disable-pip-version-check -r requirements.txt 'playwright==1.57.0')
+                "$venv/bin/python" -m playwright install --with-deps chromium >/var/log/support24-browser-install.log 2>&1 || { grep -Ei "error|failed" /var/log/support24-browser-install.log | head -12; exit 26; }
+                echo SUPPORT_COLD_GUEST_BROWSER_INSTALLED=PASS
+                install -d -m 0700 "$p/tls/panel"
+                panel_key="$p/tls/panel/panel.key"
+                panel_cert="$p/tls/panel/panel.crt"
+                openssl req -new -newkey rsa:2048 -nodes -subj '/CN=localhost' -keyout "$panel_key" -out "$p/panel.csr" >/dev/null 2>&1
+                printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$p/panel.ext"
+                openssl x509 -req -days 2 -sha256 -in "$p/panel.csr" -CA "$cert" -CAkey "$p/ca.key" -CAcreateserial -extfile "$p/panel.ext" -out "$panel_cert" >/dev/null 2>&1
+                cookie_secret=$(openssl rand -hex 32)
+                python3 - "$p" "$cookie_secret" <<'PY'
+                import json,sys
+                from pathlib import Path
+                p=Path(sys.argv[1])
+                client=json.loads((p/"realm-import/support-staging-realm.json").read_text())["clients"][0]
+                (p/"frontend-secrets.toml").write_text(
+                    '[auth]\nredirect_uri="https://localhost:18502/oauth2callback"\n'
+                    f'cookie_secret="{sys.argv[2]}"\nclient_id="{client["clientId"]}"\nclient_secret="{client["secret"]}"\n'
+                    'server_metadata_url="https://localhost:18443/realms/support-staging/.well-known/openid-configuration"\n'
+                    'expose_tokens=["access"]\n\n[auth.client_kwargs]\ncode_challenge_method="S256"\n'
+                )
+                PY
+                # The journal disk is disposable, created by the isolated runner and extracted offline.
+                install -d -m 2755 -g systemd-journal /var/log/journal
+                printf '%s\n' 'LABEL=SUPPORT24LOG /var/log/journal ext4 defaults,nosuid,nodev,noexec,x-systemd.device-timeout=15s 0 2' >> /etc/fstab
+                mount /var/log/journal
+                chgrp systemd-journal /var/log/journal
+                chmod 2755 /var/log/journal
+                journalctl --flush
+                test "$(findmnt -n -o FSTYPE --mountpoint /var/log/journal)" = ext4
+                echo SUPPORT_COLD_JOURNAL_DISK_MOUNTED=PASS
+                install -d -m 0755 /opt/jadel-support-staging-frontend/app
+                git archive "$head" | tar -xf - -C /opt/jadel-support-staging-frontend/app
+                chmod -R a+rX /opt/jadel-support-staging-frontend
+                install -m 0755 ops/private-staging/recovery/verify-local-dependencies.sh /opt/jadel-support-staging-frontend/verify-local-dependencies.sh
+                install -m 0644 ops/private-staging/recovery/jadel-support-staging-panel.service /etc/systemd/system/jadel-support-staging-panel.service
+                cmp ops/private-staging/recovery/jadel-support-staging-panel.service /etc/systemd/system/jadel-support-staging-panel.service
+                dst=/home/ubuntu/support-staging-private
+                install -d -m 0700 "$dst" "$dst/tls" "$dst/tls/frontend"
+                install -m 0600 "$p/frontend-secrets.toml" "$dst/frontend-secrets.toml"
+                install -m 0600 "$cert" "$dst/tls/ca.crt"
+                install -m 0600 "$panel_cert" "$dst/tls/frontend/frontend.crt"
+                install -m 0600 "$panel_key" "$dst/tls/frontend/frontend.key"
+                for leaf in "$panel_cert" "$p/tls/idp/idp.crt"; do
+                  openssl x509 -in "$leaf" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A
+                  echo
+                done > "$p/spki.txt"
+                systemd-analyze verify /etc/systemd/system/jadel-support-staging-panel.service
+                systemctl daemon-reload
+                systemctl enable --now jadel-support-staging-panel.service
+                wait_http 200 https://localhost:18502/_stcore/health
+                echo SUPPORT_COLD_EXACT_SYSTEMD_BEFORE_BOOT=PASS
+                "$venv/bin/python" "$tmp/browser-test.py" "$p"
+                printf '%s\n' "$p" > /var/lib/support24/private-dir
+                printf '%s\n' "$idp_pass" > "$p/auth-fixture"
+                cat /proc/sys/kernel/random/boot_id > /var/lib/support24/boot-before
+                printf '%s\n' "$tmp" > /var/lib/support24/fixture-location
+                cat > /etc/systemd/system/support24-idp-observer.service <<'UNIT'
+                [Unit]
+                Description=Support24 isolated dependency probe
+                After=docker.service
+                Requires=docker.service
+                RequiresMountsFor=/var/log/journal
+                [Service]
+                Type=oneshot
+                ExecStart=/bin/bash /root/support24/idp-probe.sh POST
+                StandardOutput=journal+console
+                StandardError=journal+console
+                TimeoutStartSec=270
+                UNIT
+                cat /proc/sys/kernel/random/boot_id > /var/lib/support24/initial-boot
+                printf 'SUPPORT_COLD_BOOT_ID_INITIAL=%s\n' "$(cat /var/lib/support24/initial-boot)"
+                cat > /etc/systemd/system/support24-verify-reboot.service <<'UNIT'
+                [Unit]
+                Description=Verify disposable Support Tickets cold start
+                After=docker.service network-online.target support24-idp-observer.service
+                Wants=network-online.target support24-idp-observer.service
+                RequiresMountsFor=/var/log/journal
+                [Service]
+                Type=oneshot
+                ExecStart=/bin/bash /root/support24/verify.sh
+                ExecStopPost=/bin/bash /root/support24/shutdown-observer.sh
+                StandardOutput=journal+console
+                StandardError=journal+console
+                TimeoutStartSec=7min
+                TimeoutStopSec=45s
+                [Install]
+                WantedBy=multi-user.target
+                UNIT
+                systemctl daemon-reload
+                systemctl enable support24-verify-reboot.service
+                echo SUPPORT_COLD_REQUESTING_GUEST_REBOOT=PASS
+                trap - EXIT ERR
+                sync
+                systemctl reboot
+            - path: /root/support24/verify.sh
+              permissions: '0700'
+              content: |
+                #!/bin/bash
+                set -Eeuo pipefail
+                umask 077
+                findmnt -n --mountpoint /var/log/journal >/dev/null
+                record=/var/log/journal/support-panel-post.record
+                touch "$record"
+                phase=BOOT_ID
+                u=jadel-support-staging-panel.service
+                b=/var/lib/support24
+                checkpoint() {
+                  printf 'SUPPORT_COLD_%s=%s\n' "$1" "$2" | tee -a "$record"
+                  sync -f "$record"
+                }
+                begin() { phase="$1"; checkpoint "${phase}_CHECK" BEGIN; }
+                pass() { checkpoint "${phase}_CHECK" PASS; }
+                finish() {
+                  local code="$1" state key val
+                  trap - EXIT TERM
+                  set +e
+                  checkpoint VERIFY_EXIT "$code"
+                  if ((code)); then checkpoint FAILED_PHASE "$phase"; fi
+                  state=$(timeout 5 systemctl show "$u" --property=ActiveState,SubState,Result,NRestarts 2>/dev/null)
+                  while IFS='=' read -r key val; do
+                    case "$key" in ActiveState|SubState|Result|NRestarts)
+                      if [[ "$val" =~ ^[a-z0-9-]+$ ]]; then checkpoint "UNIT_${key^^}" "$val"; fi;;
+                    esac
+                  done <<< "$state"
+                  if [[ -n "${cert:-}" ]]; then
+                    status FINAL_BAO "$bao/v1/sys/health"
+                    status FINAL_API "$ready"
+                    status FINAL_IDP "$discovery"
+                    status FINAL_PANEL "$panel"
+                  fi
+                  timeout 5 journalctl --sync || :
+                  timeout 5 sync || :
+                  checkpoint VERIFY_FINISHED "$code"
+                  exit "$code"
+                }
+                trap 'finish "$?"' EXIT
+                trap 'exit 124' TERM
+                begin BOOT_ID
+                initial=$(cat "$b/initial-boot")
+                second=$(cat /proc/sys/kernel/random/boot_id)
+                test -n "$initial" && test -n "$second" && test "$initial" != "$second" || exit 31
+                checkpoint BOOT_ID_FINAL "$second"
+                pass
+                begin EXACT_SHA
+                tmp=$(cat "$b/fixture-location")
+                cd "$tmp/src"
+                head=$(git rev-parse HEAD)
+                test "$head" = a93e272f70afeb9d3802abc80e2ae37f44011407
+                checkpoint SHA_AFTER_REBOOT "$head"
+                pass
+                begin UNIT_MATCH
+                cmp -s ops/private-staging/recovery/"$u" /etc/systemd/system/"$u"
+                test "$(systemctl is-enabled "$u")" = enabled
+                pass
+                p="$PWD/private"
+                cert="$p/tls/ca.crt"
+                bao=https://localhost:18200
+                panel=https://localhost:18502/_stcore/health
+                ready=http://127.0.0.1:18080/health/ready
+                discovery=https://localhost:18443/realms/support-staging/.well-known/openid-configuration
+                anonymous='http://127.0.0.1:18080/v1/dashboards/tickets/summary?start=2026-12-01&end=2026-12-09'
+                http() {
+                  local code rc=0
+                  code=$(curl --noproxy '*' --cacert "$cert" -s -o /dev/null -w '%{http_code}' --max-time 3 "$1") || rc=$?
+                  if ((rc == 7)); then printf CONNECT_REFUSED
+                  elif ((rc)); then printf 'CURL_%d' "$rc"
+                  elif [[ "$code" =~ ^[1-5][0-9]{2}$ ]]; then printf '%s' "$code"
+                  else printf UNKNOWN; fi
+                }
+                status() { checkpoint "$1" "$(http "$2")"; }
+                check_http() {
+                  local expect="$2" url="$3" budget="$4" code last='' deadline next_sample=0
+                  begin "$1"
+                  deadline=$((SECONDS + budget))
+                  while :; do
+                    code=$(http "$url")
+                    if [[ "$code" != "$last" ]]; then checkpoint "${phase}_HTTP" "$code"; last="$code"; fi
+                    if [[ "$code" == "$expect" ]]; then pass; return 0; fi
+                    if [[ "$phase" == IDP_READY ]] && ((SECONDS >= next_sample)); then
+                      idp_sample
+                      next_sample=$((SECONDS+8))
+                    fi
+                    ((SECONDS < deadline)) || return 1
+                    sleep 2
+                  done
+                }
+                # Read only the fixture containers. Never emit Docker logs, environments, or raw TLS output.
+                idp_sample() {
+                  command -v docker >/dev/null || return 0
+                  local service cid state lines label category
+                  for service in support-idp oidc-db; do
+                    label="${service^^}"; label="${label//-/_}"
+                    cid=$(timeout 2 docker ps -aq --filter label=com.docker.compose.project=support-pr24-native-lab --filter "label=com.docker.compose.service=$service" 2>/dev/null | head -1) || cid=''
+                    if [[ ! "$cid" =~ ^[a-f0-9]{12,64}$ ]]; then checkpoint "${label}_STATE" UNAVAILABLE; continue; fi
+                    state=$(timeout 2 docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}:{{.State.OOMKilled}}:{{.RestartCount}}' "$cid" 2>/dev/null) || state=UNAVAILABLE
+                    [[ "$state" =~ ^[a-z0-9:-]+$ ]] || state=UNAVAILABLE
+                    checkpoint "${label}_STATE" "$state"
+                    lines=$(timeout 2 docker logs --since 20s --tail 50 "$cid" 2>&1) || lines=''
+                    category=NO_KNOWN_MARKER
+                    if [[ "$lines" =~ SIGSEGV|SIGILL ]]; then category=JVM_FATAL_SIGNAL
+                    elif grep -qiE 'connection.*refused|acquisition timeout|unable to obtain JDBC|not accepting connections' <<<"$lines"; then category=DATABASE_NOT_READY
+                    elif grep -qiE 'permission denied|certificate.*(could not|failed)|failed to load.*(key|cert)' <<<"$lines"; then category=CERT_OR_FILE_ERROR
+                    elif grep -qiE 'listening on: https|ready to accept connections' <<<"$lines"; then category=LISTENING
+                    fi
+                    checkpoint "${label}_LOG_CLASS" "$category"
+                  done
+                  return 0
+                }
+                check_http BAO_SEALED 503 "$bao/v1/sys/health" 60
+                check_http API_READY 200 "$ready" 60
+                begin INDEPENDENT_IDP
+                grep -Eq '^SUPPORT_IDP_POST_READY_SECONDS=[0-9]+$' /var/log/journal/support-idp-POST.record
+                grep -Fxq "SUPPORT_IDP_POST_BOOT_ID=$second" /var/log/journal/support-idp-POST.record
+                grep -Fxq "SUPPORT_IDP_POST_SHA=$head" /var/log/journal/support-idp-POST.record
+                pass
+                check_http IDP_READY 200 "$discovery" 15
+                begin PANEL_PRESTART_DENIED
+                deadline=$((SECONDS+75))
+                while :; do
+                  journalctl -b -u "$u" --no-pager -o cat > "$b/current-panel-journal"
+                  grep -Fxq SUPPORT_STAGING_DEPENDENCIES_UNAVAILABLE "$b/current-panel-journal" && break
+                  ((SECONDS < deadline)) || exit 32
+                  sleep 2
+                done
+                pass
+                # Check dependencies again at the time of the negative panel probe. Never unseal on a partial result.
+                check_http BAO_STILL_SEALED 503 "$bao/v1/sys/health" 0
+                check_http API_STILL_READY 200 "$ready" 0
+                check_http IDP_STILL_READY 200 "$discovery" 0
+                check_http PANEL_REFUSED CONNECT_REFUSED "$panel" 0
+                checkpoint PANEL_REFUSED_WHILE_SEALED PASS
+                checkpoint PRE_UNSEAL_STATUS "503:200:200:CONNECT_REFUSED"
+                begin REQUEST_UNSEAL
+                python3 -c 'import json,sys; print(json.dumps({"key":json.load(open(sys.argv[1]))["keys_base64"][0]}))' "$p/bao-bootstrap.json" |
+                  curl --noproxy '*' --cacert "$cert" --max-time 12 -fsS -H 'Content-Type: application/json' --data-binary @- "$bao/v1/sys/unseal" > /dev/null
+                pass
+                check_http BAO_UNSEALED 200 "$bao/v1/sys/health" 30
+                checkpoint LAB_UNSEALED PASS
+                # Do not start/restart the panel manually: exercise the exact unit's automatic retry.
+                check_http PANEL_RECOVERED 200 "$panel" 75
+                begin PANEL_ACTIVE
+                test "$(systemctl is-active "$u")" = active
+                pass
+                checkpoint SYSTEMD_AUTO_RECOVERY PASS
+                check_http ANON_DENIED 401 "$anonymous" 0
+                begin BROWSER
+                export PLAYWRIGHT_BROWSERS_PATH=/var/lib/support24/browsers
+                if timeout --kill-after=5s 75s /opt/jadel-support-staging-frontend/venv/bin/python "$tmp/browser-test.py" "$p" >"$b/post-boot-browser.log" 2>&1; then
+                  br=0
+                else
+                  br=$?
+                fi
+                while IFS= read -r marker; do
+                  printf '%s\n' "${marker/SUPPORT_FULL_BROWSER_/SUPPORT_COLD_BROWSER_}" | tee -a "$record"
+                  sync -f "$record"
+                done < <(grep -Ex 'SUPPORT_FULL_BROWSER_[A-Z0-9_]+=[A-Za-z0-9_.:-]+' "$b/post-boot-browser.log" || true)
+                checkpoint BROWSER_EXIT "$br"
+                test "$br" = 0
+                for profile in LAB_A LAB_B LAB_AGENT; do
+                  grep -Fxq "SUPPORT_FULL_BROWSER_${profile}=PASS" "$b/post-boot-browser.log"
+                done
+                pass
+                checkpoint BOOT_AND_BROWSER PASS
+            - path: /root/support24/idp-probe.sh
+              permissions: '0700'
+              content: |
+                #!/bin/bash
+                set -Eeuo pipefail
+                umask 077
+                base=/var/lib/support24
+                p=$(cat "$base/private-dir")
+                [[ "$p" == "$base/"* && -r "$p/tls/ca.crt" ]]
+                findmnt -n --mountpoint /var/log/journal >/dev/null
+                phase="$1"
+                [[ "$phase" == PRE || "$phase" == POST ]]
+                e="/var/log/journal/support-idp-$phase.record"
+                mark() { printf 'SUPPORT_IDP_%s_%s\n' "$phase" "$1" | tee -a "$e"; sync -f "$e"; }
+                tls() {
+                 local out rc=0
+                 out=$(curl --noproxy '*' --proto '=https' --silent --cacert "$p/tls/ca.crt" --max-time 3 "$@" 'https://localhost:18443/realms/support-staging/.well-known/openid-configuration') || rc=$?
+                 if ((rc)); then printf 'CURL_%s' "$rc"; return; fi
+                 if python3 -c 'import sys,json; assert json.load(sys.stdin)["issuer"]=="https://localhost:18443/realms/support-staging"' >/dev/null 2>&1 <<< "$out"; then printf ISSUER_OK; else printf ISSUER_INVALID; fi
+                }
+                id() { timeout 3 docker ps -aq --filter "label=com.docker.compose.project=support-pr24-native-lab" --filter "label=com.docker.compose.service=$1" 2>/dev/null; }
+                state() {
+                 local s x
+                 x=$(id "$1") || x=''
+                 if [[ ! "$x" =~ ^[a-f0-9]{12,64}$ ]]; then printf UNAVAILABLE; return; fi
+                 s=$(timeout 3 docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}:{{.State.OOMKilled}}:{{.RestartCount}}' "$x" 2>/dev/null) || s=''
+                 if [[ "$s" =~ ^[a-z0-9:]+$ ]]; then printf '%s' "$s"; else printf UNAVAILABLE; fi
+                }
+                db_auth() {
+                 local db out pass
+                 db=$(id oidc-db) || db=''
+                 [[ "$db" =~ ^[a-f0-9]{12,64}$ ]] || return 1
+                 IFS= read -r pass < "$p/auth-fixture"
+                 out=$(printf '%s\n' "$pass" | timeout 4 docker exec -i "$db" sh -c 'IFS= read -r PGPASSWORD; export PGPASSWORD PGCONNECT_TIMEOUT=2; exec psql -XAtq -w -h 127.0.0.1 -U support_oidc_stage -d support_oidc_stage -c "SELECT current_user"' 2>/dev/null) || return 1
+                 [[ "$out" == support_oidc_stage ]]
+                }
+                boot=$(cat /proc/sys/kernel/random/boot_id)
+                if [[ "$phase" == PRE ]]; then printf '%s\n' "$boot" > "$base/boot-before"; else [[ "$boot" != "$(cat "$base/boot-before")" ]]; fi
+                mark "BOOT_ID=$boot"
+                mark "SHA=$(git -C "${p%/private}" rev-parse HEAD)"
+                for ((n=0; n<25; n++)); do
+                 a=$(tls); b=$(tls --ipv4 --resolve localhost:18443:127.0.0.1)
+                 if db_auth; then pg=OK; else pg=FAIL; fi
+                 mark "SAMPLE=$n:$SECONDS:$pg:$a:$b:$(state oidc-db):$(state support-idp)"
+                 if [[ "$pg:$a:$b" == OK:ISSUER_OK:ISSUER_OK ]]; then mark "READY_SECONDS=$SECONDS"; exit 0; fi
+                 sleep 4
+                done
+                kid=$(id support-idp) || kid=''
+                if [[ "$kid" =~ ^[a-f0-9]{12,64}$ ]]; then
+                 timeout 4 docker logs --tail 200 "$kid" 2>&1 | grep -Eo 'SIGILL|SIGSEGV|OutOfMemoryError|Permission denied|Connection refused|Failed to obtain JDBC|Failed to start server' | sed -E 's/[[:space:]]+/_/g' | sort -u | while read -r x; do mark "LOG_CLASS=$x"; done || :
+                fi
+                mark 'RESULT=TIMEOUT'; exit 1
+            - path: /root/support24/shutdown-observer.sh
+              permissions: '0700'
+              content: |
+                #!/bin/bash
+                set -Eeuo pipefail
+                umask 077
+                [[ "${SERVICE_RESULT:-}" =~ ^[a-z-]+$ ]]
+                if findmnt -n --mountpoint /var/log/journal >/dev/null; then
+                  printf 'SUPPORT_COLD_SERVICE_RESULT=%s\n' "$SERVICE_RESULT" | tee -a /var/log/journal/support-panel-post.record
+                  journalctl --sync
+                fi
+                sync
+                systemctl --no-block poweroff
+          runcmd:
+            - [bash, /root/support24/setup.sh]
+          CLOUD_SEED_INTEGRATED
+          printf 'instance-id: support24-panel-20261210\nlocal-hostname: support24-kvm-lab\n' > metadata
+          cloud-localds seed.iso user-data metadata
+          rc=0
+          sudo timeout --kill-after 15s 1080 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 3 -m 8192 \
+           -display none -monitor none -serial "file:$t/serial.log" -nic user,model=virtio-net-pci \
+           -drive "if=virtio,format=qcow2,file=$t/guest.qcow2" -drive "if=virtio,format=raw,file=$t/evidence.raw" \
+           -drive "media=cdrom,readonly=on,file=$t/seed.iso" > "$t/qemu.log" 2>&1 || rc=$?
+          echo "SUPPORT_IDP_HOST_QEMU_EXIT=$rc"
+          for entry in support-idp-POST support-panel-post; do
+           debugfs -R "cat /$entry.record" "$t/evidence.raw" 2>/dev/null | grep -E '^SUPPORT_(IDP|COLD)_[A-Z0-9_]+=[a-zA-Z0-9_:.-]+$' > "$t/$entry.filtered" || :
+           cat "$t/$entry.filtered"
+          done
+          grep -aEo 'SUPPORT_COLD_(JOURNAL_DISK_MOUNTED=PASS|SETUP_FAILED_LINE=[0-9]+|BOOT_ID_INITIAL=[a-f0-9-]+|EXACT_SYSTEMD_BEFORE_BOOT=PASS)' "$t/serial.log" | sort -u || :
+          test "$rc" -eq 0
+          sha=a93e272f70afeb9d3802abc80e2ae37f44011407
+          grep -Fxq "SUPPORT_IDP_POST_SHA=$sha" "$t/support-idp-POST.filtered"
+          grep -qx "SUPPORT_COLD_SHA_AFTER_REBOOT=$sha" "$t/support-panel-post.filtered"
+          for m in INDEPENDENT_IDP_CHECK=PASS PANEL_PRESTART_DENIED_CHECK=PASS PRE_UNSEAL_STATUS=503:200:200:CONNECT_REFUSED LAB_UNSEALED=PASS SYSTEMD_AUTO_RECOVERY=PASS ANON_DENIED_CHECK=PASS BROWSER_LAB_A=PASS BROWSER_LAB_B=PASS BROWSER_LAB_AGENT=PASS BOOT_AND_BROWSER=PASS VERIFY_FINISHED=0 SERVICE_RESULT=success; do
+           grep -Fxq "SUPPORT_COLD_$m" "$t/support-panel-post.filtered"
+          done
+          echo SUPPORT_COLD_DURABLE_EVIDENCE=PASS
