@@ -56,8 +56,11 @@ jobs:
           test -x "$certutil_bin"
           python3 -m venv "$lab/api"
           python3 -m venv "$lab/panel"
-          "$lab/api/bin/python" -m pip install -r source/requirements-api.txt
-          "$lab/panel/bin/python" -m pip install -r source/requirements.txt playwright==1.58.0
+          httpx_pin="$(grep -Ex 'httpx==0\.28\.1' source/requirements-dev.txt)"
+          "$lab/api/bin/python" -m pip install -r source/requirements-api.txt "$httpx_pin"
+          "$lab/panel/bin/python" -m pip install -r source/requirements.txt playwright==1.58.0 "$httpx_pin"
+          "$lab/api/bin/python" -c 'import httpx, jwt, psycopg'
+          "$lab/panel/bin/python" -c 'import httpx, playwright, streamlit'
           "$lab/api/bin/python" -m pip check
           "$lab/panel/bin/python" -m pip check
           {
