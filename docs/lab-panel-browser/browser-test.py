@@ -15,8 +15,8 @@ try:
         db = Path(home) / '.local/share/pki/nssdb'
         db.mkdir(parents=True, mode=0o700)
         env = {'HOME':home,'PATH':os.defpath}
-        subprocess.run(['certutil','-N','--empty-password','-d','sql:'+str(db)],check=True,env=env,capture_output=True)
-        subprocess.run(['certutil','-A','-d','sql:'+str(db),'-n','SuperTicket local TLS leaf',
+        subprocess.run([os.environ.get('ST_CERTUTIL','certutil'),'-N','--empty-password','-d','sql:'+str(db)],check=True,env=env,capture_output=True)
+        subprocess.run([os.environ.get('ST_CERTUTIL','certutil'),'-A','-d','sql:'+str(db),'-n','SuperTicket local TLS leaf',
                         '-t','P,,','-i',str(cert)],check=True,env=env,capture_output=True)
         browser = pw.chromium.launch(executable_path=os.environ['ST_CHROMIUM'], headless=True,
             chromium_sandbox=True, env=env, args=['--no-proxy-server', '--disable-background-networking'])
