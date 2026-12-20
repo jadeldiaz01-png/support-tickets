@@ -92,6 +92,11 @@ def login(user,password,expected,phase):
     break
    time.sleep(.3)
   else:
+   execution=got.get("execution",[""])[0].lower().replace("_","-")
+   label=("profile_required" if "profile" in execution else
+     "required_action" if "/login-actions/required-action" in u.path else
+     "login_action" if "/login-actions/" in u.path else "other")
+   print("ST_OIDC_CALLBACK_LOCATION="+label,flush=True)
    raise RuntimeError("OIDC callback did not arrive")
   if got.get("state")!=[state] or not got.get("code") or got.get("error"):
    raise RuntimeError("invalid OIDC callback")
@@ -126,7 +131,8 @@ def main():
      "attributes":{"pkce.code.challenge.method":"S256"},
      "protocolMappers":[{"name":"tenant-id","protocol":"openid-connect","protocolMapper":"oidc-usermodel-attribute-mapper",
       "config":{"user.attribute":"tenant_id","claim.name":"tenant_id","jsonType.label":"String","userinfo.token.claim":"true"}}]}],
-    "users":[{"username":u,"enabled":True,"attributes":{"tenant_id":[v]},
+    "users":[{"username":u,"enabled":True,"firstName":"Demo","lastName":v.capitalize(),
+      "email":u+"@example.invalid","emailVerified":True,"requiredActions":[],"attributes":{"tenant_id":[v]},
       "credentials":[{"type":"password","value":passwords[u],"temporary":False}]} for u,v in USERS.items()]}))
   p.chmod(0o644) # container's nonroot UID can read, parent directory private
   name="st-browser-idp-"+secrets.token_hex(5)
