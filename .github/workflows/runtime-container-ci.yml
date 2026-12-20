@@ -12,16 +12,27 @@ jobs:
   runtime-container:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Refuse a build from any other source revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$CANDIDATE_SHA" ]]
       - name: Build current Streamlit runtime container
-        run: docker build --pull -t jadel-support-runtime:${GITHUB_SHA} .
+        run: docker build --pull --label org.opencontainers.image.revision="$CANDIDATE_SHA" -t jadel-support-runtime:${CANDIDATE_SHA} .
       - name: Start and verify current runtime health
         shell: bash
         run: |
           set -euo pipefail
-          docker run -d --name jadel-support-test -p 18501:8501 jadel-support-runtime:${GITHUB_SHA}
+          docker run -d --name jadel-support-test -p 18501:8501 jadel-support-runtime:${CANDIDATE_SHA}
           trap 'docker logs jadel-support-test || true; docker rm -f jadel-support-test || true' EXIT
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18501/_stcore/health >/dev/null; then
@@ -153,15 +164,26 @@ jobs:
   api-container:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Checkout immutable revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Refuse a build from any other source revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$CANDIDATE_SHA" ]]
       - name: Build foundation API container
-        run: docker build --pull -f Dockerfile.api -t jadel-support-api:${GITHUB_SHA} .
+        run: docker build --pull --label org.opencontainers.image.revision="$CANDIDATE_SHA" -f Dockerfile.api -t jadel-support-api:${CANDIDATE_SHA} .
       - name: Verify API liveness without granting production authority
         run: |
           set -euo pipefail
-          docker run -d --name jadel-support-api-test -p 18000:8000 jadel-support-api:${GITHUB_SHA}
+          docker run -d --name jadel-support-api-test -p 18000:8000 jadel-support-api:${CANDIDATE_SHA}
           trap 'docker logs jadel-support-api-test || true; docker rm -f jadel-support-api-test || true' EXIT
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18000/health/live >/dev/null; then
