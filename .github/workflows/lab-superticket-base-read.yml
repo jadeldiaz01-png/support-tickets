@@ -1,0 +1,28 @@
+name: SuperTicket lab base availability
+on:
+  push:
+    branches: [lab/superticket-recovery-runbook-20261220]
+    paths: [.github/workflows/lab-superticket-base-read.yml]
+permissions: {}
+jobs:
+  read-base:
+    if: github.repository == 'jadeldiaz01-png/support-tickets' && github.ref == 'refs/heads/lab/superticket-recovery-runbook-20261220' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    env:
+      BASE: python@sha256:782412e85d0f0984994c290652577d4018aff08145c85b262bb63dc0c7522254
+    steps:
+      - name: Pull the exact public Linux amd64 base, without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export DOCKER_CONFIG="$RUNNER_TEMP/superticket-anonymous"
+          install -d -m 700 "$DOCKER_CONFIG"
+          docker image pull --platform linux/amd64 "$BASE"
+          docker image inspect --format '{{.Os}}/{{.Architecture}}' "$BASE" | grep -Fx 'linux/amd64'
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$BASE" |
+            grep -Ex "(docker.io/library/|library/)?$BASE"
+          echo 'SUPERTICKET_BASE_AVAILABLE=true'
+          echo 'SUPERTICKET_IMAGES_RETAINED=false'
+          echo 'PRODUCTION_AUTHORIZED=false'
