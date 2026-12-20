@@ -14,12 +14,12 @@ jobs:
       - name: Checkout immutable test harness
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 689825f192613612ad520d63e92bb29527ed3b81
+          ref: bb7ff2365f8a67b2f57c32a7c49945d6ec04de1b
           persist-credentials: false
       - name: Run four synthetic browser logins across one Keycloak restart
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "689825f192613612ad520d63e92bb29527ed3b81"
+          test "$(git rev-parse HEAD)" = "bb7ff2365f8a67b2f57c32a7c49945d6ec04de1b"
           export DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/st-oidc-docker.XXXXXX")"
           python3 -I -B docs/lab-browser-keycloak.py
