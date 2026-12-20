@@ -1,0 +1,89 @@
+name: SuperTicket lab browser OpenBao seal test
+on:
+  push:
+    branches: [lab/superticket-recovery-runbook-20261220]
+    paths: [.github/workflows/lab-superticket-browser-openbao.yml]
+permissions:
+  contents: read
+jobs:
+  recovered-panel:
+    if: github.repository == 'jadeldiaz01-png/support-tickets' && github.ref == 'refs/heads/lab/superticket-recovery-runbook-20261220' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      CANDIDATE: a8e0a537b39d0b699c75e40ebc1db6e917d3907e
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Checkout exact app source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: source
+          persist-credentials: false
+      - name: Checkout exact disposable harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 0d8e5f1b9ae2970549bfec2bd617884d260599a3
+          path: harness
+          persist-credentials: false
+      - name: Prepare browser and independently pinned lab tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(id -u)" != 0
+          test "$(git -C source rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git -C harness rev-parse HEAD)" = "0d8e5f1b9ae2970549bfec2bd617884d260599a3"
+          lab="$(mktemp -d "$RUNNER_TEMP/st-panel.XXXXXX")"
+          mkdir -p "$lab/tools"
+          cp harness/docs/lab-panel-browser/*.py "$lab/"
+          curl -fsSL --max-time 110 -o "$lab/tools/keycloak.tar.gz" https://github.com/keycloak/keycloak/releases/download/26.8.2/keycloak-26.8.2.tar.gz
+          curl -fsSL --max-time 70 -o "$lab/tools/opa" https://github.com/open-policy-agent/opa/releases/download/v1.21.1/opa_linux_amd64
+          echo "dd124787283918bc597628887168333465ee2a811a389e0003569e52be7e487f  $lab/tools/keycloak.tar.gz" | sha256sum -c -
+          echo "23c654cdb52fc80c3f30e85c0c884a15f78a10173d0a5a060aa25eac15f48fbb  $lab/tools/opa" | sha256sum -c -
+          chmod 700 "$lab/tools/opa"
+          curl -fsSL --max-time 100 -o "$lab/tools/bao.tar.gz" 'https://github.com/openbao/openbao/releases/download/v2.7.4/openbao_2.7.4_linux_amd64.tar.gz'
+          echo "07da74902ea02b35acf06dd5e446e02fd8dd982f82ca06a0ae6c4e27a38d0cd4  $lab/tools/bao.tar.gz" | sha256sum -c -
+          tar -xzf "$lab/tools/bao.tar.gz" -C "$lab/tools" bao
+          test -x "$lab/tools/bao"
+          pgbin="$(find /usr/lib/postgresql -path '*/bin/pg_verifybackup' -type f | sort -V | tail -1 | xargs -r dirname)"
+          test -x "$pgbin/postgres"
+          pgmajor="$(basename "$(dirname "$pgbin")")"
+          test -d "/usr/share/postgresql/$pgmajor"
+          if command -v certutil >/dev/null; then
+            certutil_bin="$(command -v certutil)"
+          else
+            ( cd "$lab/tools" && apt-get download libnss3-tools && dpkg-deb -x libnss3-tools_*.deb nss )
+            certutil_bin="$lab/tools/nss/usr/bin/certutil"
+          fi
+          test -x "$certutil_bin"
+          python3 -m venv "$lab/api"
+          python3 -m venv "$lab/panel"
+          httpx_pin="$(grep -Ex 'httpx==0\.28\.1' source/requirements-dev.txt)"
+          "$lab/api/bin/python" -m pip install -r source/requirements-api.txt "$httpx_pin"
+          "$lab/panel/bin/python" -m pip install -r source/requirements.txt playwright==1.58.0 "$httpx_pin"
+          "$lab/api/bin/python" -c 'import httpx, jwt, psycopg'
+          "$lab/panel/bin/python" -c 'import httpx, playwright, streamlit'
+          "$lab/api/bin/python" -m pip check
+          "$lab/panel/bin/python" -m pip check
+          {
+            echo "ST_LAB=$lab"
+            echo "ST_SOURCE=$PWD/source"
+            echo "ST_PGBIN=$pgbin"
+            echo "ST_PGSHARE=/usr/share/postgresql/$pgmajor"
+            echo "ST_OPA=$lab/tools/opa"
+            echo "ST_BAO=$lab/tools/bao"
+            echo "ST_KEYCLOAK_TAR=$lab/tools/keycloak.tar.gz"
+            echo "ST_CERTUTIL=$certutil_bin"
+            echo "ST_CHROMIUM=$(command -v google-chrome)"
+            echo "ST_PLAYWRIGHT_PY=$lab/panel/bin/python"
+            echo "ST_PANEL_PY=$lab/panel/bin/python"
+          } >> "$GITHUB_ENV"
+      - name: Restore synthetic data and check the same browser sessions across OpenBao seal
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          "$ST_LAB/api/bin/python" -B "$ST_LAB/rehearse-bao.py"
+          echo 'ST_FULL_GUEST_REBOOT=false ST_OPENBAO_LAB_ONLY=true PRODUCTION_AUTHORIZED=false'
