@@ -1,0 +1,64 @@
+name: SuperTicket lab pair recovery
+on:
+  push:
+    branches: [lab/superticket-recovery-runbook-20261220]
+    paths: [.github/workflows/lab-superticket-pair-recovery.yml]
+permissions:
+  contents: read
+jobs:
+  lab-pair:
+    if: github.repository == 'jadeldiaz01-png/support-tickets' && github.ref == 'refs/heads/lab/superticket-recovery-runbook-20261220' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      CANDIDATE: a8e0a537b39d0b699c75e40ebc1db6e917d3907e
+    steps:
+      - name: Check out candidate, not the lab harness revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - name: Build, export and reload the exact pair locally
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test -z "$(git status --porcelain)"
+          folder="$(mktemp -d "$RUNNER_TEMP/st-images.XXXXXX")"
+          export DOCKER_CONFIG="$folder/docker"
+          install -d -m 700 "$DOCKER_CONFIG" "$folder/context"
+          git archive "$CANDIDATE" | tar -x -C "$folder/context"
+          panel="jadel-support-runtime:$CANDIDATE"
+          api="jadel-support-api:$CANDIDATE"
+          docker build --pull --platform linux/amd64 --label "org.opencontainers.image.revision=$CANDIDATE" -t "$panel" "$folder/context"
+          docker build --pull --platform linux/amd64 --label "org.opencontainers.image.revision=$CANDIDATE" -f "$folder/context/Dockerfile.api" -t "$api" "$folder/context"
+          panel_id="$(docker image inspect --format '{{.Id}}' "$panel")"
+          api_id="$(docker image inspect --format '{{.Id}}' "$api")"
+          test "$panel_id" != "$api_id"
+          docker image save --output "$folder/panel.tar" "$panel"
+          docker image save --output "$folder/api.tar" "$api"
+          cd "$folder"
+          sha256sum panel.tar api.tar > SHA256SUMS
+          docker image rm "$panel" "$api"
+          for tag in "$panel" "$api"; do
+            if docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi
+          done
+          sha256sum --check --strict SHA256SUMS
+          docker image load --input panel.tar
+          docker image load --input api.tar
+          test "$(docker image inspect --format '{{.Id}}' "$panel")" = "$panel_id"
+          test "$(docker image inspect --format '{{.Id}}' "$api")" = "$api_id"
+          for tag in "$panel" "$api"; do
+            test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag")" = "$CANDIDATE"
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$tag")" = 'linux/amd64'
+          done
+          {
+            echo "Candidate: $CANDIDATE"
+            echo "Panel ID: $panel_id"
+            echo "API ID: $api_id"
+            cat SHA256SUMS
+            echo 'LOCAL_IMAGE_RELOAD=PASS'
+            echo 'INDEPENDENT_ARTIFACT_RETENTION=false'
+            echo 'PRODUCTION_AUTHORIZED=false'
+          } >> "$GITHUB_STEP_SUMMARY"
