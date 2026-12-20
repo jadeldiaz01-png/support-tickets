@@ -16,6 +16,11 @@ from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHand
 
 PORT=18443
 DRIVER=19517
+STAGE="bootstrap"
+def stage(value):
+ global STAGE
+ STAGE=value
+ print("ST_OIDC_STAGE="+value,flush=True)
 ISSUER=f"http://127.0.0.1:{PORT}/realms/lab-browser"
 CALLBACK=f"http://127.0.0.1:{PORT}/lab-browser-return"
 IMAGE="quay.io/keycloak/keycloak@sha256:75b5c435a83b530caba5923922f93d47b2e3f8b4ad9e79200581122996653e55"
@@ -35,11 +40,16 @@ def docker(*args,check=True):
 
 def wait_json(url,timeout):
  deadline=time.monotonic()+timeout
+ last="none"
  while time.monotonic()<deadline:
   try:
    return call(url)
-  except (OSError,URLError,ValueError):
-   time.sleep(1)
+  except HTTPError as exc:
+   last=f"http-{exc.code}"
+  except (OSError,URLError,ValueError) as exc:
+   last=type(exc).__name__
+  time.sleep(1)
+ print("ST_OIDC_LAST_READINESS="+last,flush=True)
  raise RuntimeError("readiness timed out")
 
 def wd(path,body=None,method=None):
@@ -57,7 +67,8 @@ def find(session, element):
    time.sleep(0.3)
  raise RuntimeError("login form did not render")
 
-def login(user,password,expected):
+def login(user,password,expected,phase):
+ stage(phase+"_webdriver")
  key=secrets.token_urlsafe(48)
  ch=base64.urlsafe_b64encode(hashlib.sha256(key.encode("ascii")).digest()).rstrip(b"=").decode()
  state=secrets.token_urlsafe(24)
@@ -65,12 +76,14 @@ def login(user,password,expected):
   "acceptInsecureCerts":False,"goog:chromeOptions":{"args":["--headless","--disable-gpu","--disable-background-networking","--no-first-run"]}}}})
  session="/session/"+client["sessionId"]
  try:
+  stage(phase+"_authorization_form")
   wd(session+"/url",{"url":ISSUER+"/protocol/openid-connect/auth?"+urlencode({
    "client_id":CLIENT,"redirect_uri":CALLBACK,"response_type":"code","scope":"openid profile",
    "state":state,"code_challenge":ch,"code_challenge_method":"S256"})})
   for css,value in [("#username",user),("#password",password)]:
    wd(session+"/element/"+find(session,css)+"/value",{"text":value})
   wd(session+"/element/"+find(session,"#kc-login")+"/click",{})
+  stage(phase+"_callback")
   end=time.monotonic()+15
   while time.monotonic()<end:
    u=urlsplit(wd(session+"/url"))
@@ -82,10 +95,12 @@ def login(user,password,expected):
    raise RuntimeError("OIDC callback did not arrive")
   if got.get("state")!=[state] or not got.get("code") or got.get("error"):
    raise RuntimeError("invalid OIDC callback")
+  stage(phase+"_token_exchange")
   token=call(ISSUER+"/protocol/openid-connect/token",urlencode({
    "grant_type":"authorization_code","client_id":CLIENT,
    "redirect_uri":CALLBACK,"code_verifier":key,"code":got["code"][0]}).encode(),
    {"Content-Type":"application/x-www-form-urlencoded"})
+  stage(phase+"_userinfo")
   ident=call(ISSUER+"/protocol/openid-connect/userinfo",
     headers={"Authorization":"Bearer "+token["access_token"]})
   if ident.get("tenant_id")!=expected or ident.get("preferred_username")!=user:
@@ -99,9 +114,11 @@ def login(user,password,expected):
 def main():
  if os.geteuid()==0 or not shutil.which("chromedriver"):
   raise RuntimeError("nonroot ChromeDriver required")
+ stage("registry_pull")
  docker("pull","--platform","linux/amd64",IMAGE)
+ stage("fixture_generation")
  with tempfile.TemporaryDirectory() as d:
-  p=Path(d)/"realm.json"
+  p=Path(d)/"lab-browser-realm.json"
   passwords={u:secrets.token_urlsafe(28) for u in USERS}
   p.write_text(json.dumps({"realm":"lab-browser","enabled":True,"sslRequired":"none",
     "registrationAllowed":False,"clients":[{"clientId":CLIENT,"enabled":True,"publicClient":True,
@@ -114,25 +131,37 @@ def main():
   p.chmod(0o644) # container's nonroot UID can read, parent directory private
   name="st-browser-idp-"+secrets.token_hex(5)
   with open(Path(d)/"driver.log","w") as log:
-   proc=subprocess.Popen(["chromedriver",f"--port={DRIVER}","--allowed-ips=127.0.0.1"],stdout=log,stderr=log)
+   proc=subprocess.Popen(["chromedriver",f"--port={DRIVER}"],stdout=log,stderr=log)
    try:
+    stage("webdriver_readiness")
     wait_json(f"http://127.0.0.1:{DRIVER}/status",15)
+    stage("keycloak_container_start")
     docker("run","-d","--name",name,"-p",f"127.0.0.1:{PORT}:8080",
-      "-v",str(p)+":/opt/keycloak/data/import/lab-realm.json:ro",IMAGE,"start-dev","--import-realm")
-    wait_json(ISSUER+"/.well-known/openid-configuration",100)
-    before={u:login(u,passwords[u],v) for u,v in USERS.items()}
+      "-v",str(p)+":/opt/keycloak/data/import/lab-browser-realm.json:ro",IMAGE,"start-dev","--import-realm")
+    stage("keycloak_initial_readiness")
+    wait_json(ISSUER+"/.well-known/openid-configuration",130)
+    before={u:login(u,passwords[u],v,"before") for u,v in USERS.items()}
     if len(set(before.values()))!=2:
      raise RuntimeError("expected distinct subjects")
     started=docker("inspect","--format","{{.State.StartedAt}}",name)
+    stage("keycloak_restart")
     docker("restart",name)
-    wait_json(ISSUER+"/.well-known/openid-configuration",100)
+    stage("keycloak_post_restart_readiness")
+    wait_json(ISSUER+"/.well-known/openid-configuration",130)
     if started==docker("inspect","--format","{{.State.StartedAt}}",name):
      raise RuntimeError("Keycloak restart not established")
-    after={u:login(u,passwords[u],v) for u,v in USERS.items()}
+    after={u:login(u,passwords[u],v,"after") for u,v in USERS.items()}
     if after!=before:
      raise RuntimeError("unexpected identity change after restart")
     print("ST_BROWSER_KEYCLOAK_SYNTHETIC_PASS=true identities=2 fresh_logins=4")
     print("ST_FULL_GUEST_REBOOT=false ST_APP_INTEGRATION=false PRODUCTION_AUTHORIZED=false")
+   except Exception:
+    print("ST_OIDC_CONTAINER_STATE="+docker("inspect","--format","{{.State.Status}}:{{.State.ExitCode}}",name,check=False))
+    logs=subprocess.run(["docker","logs","--tail","120",name],capture_output=True,text=True,timeout=15)
+    msg=(logs.stdout+logs.stderr).lower()
+    for label in ["permission denied","address already in use","import completed","error importing","failed to start","started in","cannot import"]:
+     print("ST_OIDC_IDP_SIGNAL",label,msg.count(label),flush=True)
+    raise
    finally:
     try:
      docker("rm","-f",name,check=False)
@@ -145,5 +174,5 @@ if __name__=="__main__":
  try:
   main()
  except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
-  print("ST_BROWSER_KEYCLOAK_SYNTHETIC_PASS=false class="+type(exc).__name__)
+  print("ST_BROWSER_KEYCLOAK_SYNTHETIC_PASS=false stage="+STAGE+" class="+type(exc).__name__)
   sys.exit(1)
